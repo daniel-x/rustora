@@ -46,9 +46,10 @@ fn parse_ids(text: &str) -> Vec<i32> {
 }
 
 /// Prints `Listening on port <port>` once the server accepts players, so a process that starts it with `--port 0`
-/// learns the port and knows that the server is ready.
+/// learns the port and knows that the server is ready. The server log gets the line too.
 fn announce_port(port: u16) {
     use std::io::Write;
+    log::info!(target: "server", "{LISTENING_ON_PORT}{port}");
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{LISTENING_ON_PORT}{port}");
     let _ = out.flush();
@@ -117,6 +118,7 @@ fn main() {
     log_channels::init(&settings.support_dir, channels);
     log_channels::install_panic_hook(&settings.support_dir);
     if independent {
+        log::info!(target: "server", "Starting independent server for mod: {mod_id}");
         println!("Starting independent server for mod: {mod_id}");
     }
     loop {
@@ -137,6 +139,7 @@ fn main() {
             log::logger().flush();
             return;
         }
+        log::info!(target: "server", "Starting a new server instance...");
         println!("Starting a new server instance...");
     }
 }
