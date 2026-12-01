@@ -63,7 +63,10 @@ Take-aways:
   Wayland, and a Vulkan or OpenGL driver. Sound needs ALSA (`libasound2`), which practically every desktop
   has; without it the game runs silently.
 
-Unpack the archive and start `rustora` (`rustora.exe` on Windows, `Rustora.app` on macOS). On the first
+Unpack the archive and start `rustora` (`rustora.exe` on Windows, `Rustora.app` on macOS). On Linux x86_64, the
+AppImage `rustora-<version>-linux-x86_64.AppImage` needs no unpacking: make it executable and start it. It needs
+FUSE (the `fusermount3` or `fusermount` command); without FUSE, start it with `--appimage-extract-and-run`. The
+AppImage starts the server with `--server` as its first argument. On the first
 start the game asks for the content of the original Red Alert: **Quick Install** downloads 13 MB from a mirror
 of the 2008 freeware release, without music and videos, then 36 MB of OpenRA assets (sprites, sounds and chrome
 that derive from the original games and that rustora does not ship, see `ASSETS.md`) from the OpenRA source
@@ -118,7 +121,8 @@ player games run their server inside the client.
 
 `packaging/linux/package.sh`, `packaging/windows/package.ps1` and `packaging/macos/package.sh` build
 archives with the binaries, the mod data of `data/` and the current GeoIP database of OpenRA, which
-they download. The release workflow runs them for tags `v*`. The Linux script builds against glibc 2.28 with
+they download. On x86_64, the Linux script also builds an AppImage with `packaging/linux/appimage.sh`, which
+downloads pinned releases of appimagetool and the AppImage runtime. The release workflow runs them for tags `v*`. The Linux script builds against glibc 2.28 with
 [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild), which needs zig. The Windows binaries link the
 C runtime statically (`.cargo/config.toml`), so they need no Visual C++ Redistributable.
 

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=rustora
+Comment=Real-time strategy game, a Rust port of OpenRA
+Exec=rustora
+Icon=rustora
+Terminal=false
+Categories=Game;StrategyGame;

@@ -54,12 +54,14 @@ jobs:
           path: |
             target/distrib/*.tar.gz
             target/distrib/*.zip
+            target/distrib/*.AppImage
       - if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v3
         with:
           files: |
             target/distrib/*.tar.gz
             target/distrib/*.zip
+            target/distrib/*.AppImage
 
   dev-release:
     if: github.ref == 'refs/heads/main'

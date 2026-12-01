@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Usage: packaging/linux/package.sh [out-dir]
 # Builds the release binaries and writes rustora-<version>-linux-<arch>.tar.gz with the binaries and the mod data
-# of data/. The game content is installed at first start. The binaries are built with cargo-zigbuild against glibc
-# $GLIBC_VERSION (default 2.28), so they also run on older distributions; this needs zig and cargo-zigbuild.
+# of data/, and on x86_64 also rustora-<version>-linux-x86_64.AppImage (appimage.sh). The game content is installed
+# at first start. The binaries are built with cargo-zigbuild against glibc $GLIBC_VERSION (default 2.28), so they also
+# run on older distributions; this needs zig and cargo-zigbuild.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 out="$(mkdir -p "${1:-$root/target/distrib}" && cd "${1:-$root/target/distrib}" && pwd)"
@@ -31,3 +32,6 @@ fi
 cp "$root/COPYING" "$root/AUTHORS" "$root/README.md" "$root/ASSETS.md" "$stage/"
 tar -C "$out" -czf "$out/$name.tar.gz" "$name"
 echo "$out/$name.tar.gz"
+if [ "$arch" = x86_64 ]; then
+  "$root/packaging/linux/appimage.sh" "$stage" "$out/$name.AppImage"
+fi
