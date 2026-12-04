@@ -6,8 +6,8 @@
 //! in order, answers each batch that carries ticks, and repeats the frames for the client until the client
 //! acknowledges them. Frames that do not fit into a datagram go over the stream in a compact packet.
 //!
-//! A client with the extension [`compact::EXTENSION_PINGS`] gets the pings of `Connection` as datagrams from its
-//! handshake on, in the lobby and in the game, instead of on the stream.
+//! The client gets the pings of `Connection` as datagrams from the start of its session, in the lobby and in the game,
+//! instead of on the stream.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -31,8 +31,6 @@ pub struct DatagramState {
     /// A batch must go out: a client batch with ticks wants its answer, or new frames wait.
     due: bool,
     last_sent: Instant,
-    /// The pings go as datagrams.
-    pub pings: bool,
     next_ping: Instant,
     /// The last round trip times of the pings in milliseconds, like the reader thread of a stream keeps them.
     ping_history: VecDeque<i32>,
@@ -48,26 +46,19 @@ impl DatagramState {
             entries: EntrySender::default(),
             due: false,
             last_sent: Instant::now(),
-            pings: false,
-            next_ping: Instant::now(),
+            next_ping: Instant::now() + PING_INTERVAL,
             ping_history: VecDeque::with_capacity(MAX_PING_SAMPLES),
         }
     }
 
-    /// Starts the ping datagrams, the first one at once.
-    pub fn enable_pings(&mut self, now: Instant) {
-        self.pings = true;
-        self.next_ping = now;
-    }
-
     /// How long the server may wait before the next ping datagram is due.
-    pub fn time_to_ping(&self, now: Instant) -> Option<Duration> {
-        self.pings.then(|| self.next_ping.saturating_duration_since(now))
+    pub fn time_to_ping(&self, now: Instant) -> Duration {
+        self.next_ping.saturating_duration_since(now)
     }
 
     /// Sends a ping datagram with the server's run time `now_ms` when one is due.
     pub fn send_ping(&mut self, now: Instant, now_ms: u64) {
-        if self.time_to_ping(now) == Some(Duration::ZERO) {
+        if self.time_to_ping(now) == Duration::ZERO {
             self.next_ping = now + PING_INTERVAL;
             self.link.send(ServerDatagram::Ping { timestamp: now_ms }.encode());
         }

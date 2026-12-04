@@ -159,8 +159,6 @@ struct TestClient {
     frames: Vec<Frame>,
     /// The handshake request of the server.
     request: Option<HandshakeRequest>,
-    /// `WebTransportExtensions` of the handshake response.
-    web_transport_extensions: Option<String>,
     /// The pings that came on the stream.
     stream_pings: usize,
 }
@@ -224,7 +222,6 @@ impl TestClient {
             messages: Vec::new(),
             frames: Vec::new(),
             request: None,
-            web_transport_extensions: None,
             stream_pings: 0,
         }
     }
@@ -283,7 +280,6 @@ impl TestClient {
                 let response = HandshakeResponse {
                     fingerprint: self.identity.as_ref().map(|(f, _)| f.clone()),
                     auth_signature,
-                    web_transport_extensions: self.web_transport_extensions.clone(),
                     mod_id: request.mod_id,
                     version: Some(version.to_string()),
                     orders_protocol: ORDERS_PROTOCOL,
@@ -519,8 +515,9 @@ fn next_batch(datagrams: &Receiver<Vec<u8>>, wanted: impl Fn(&ServerBatch) -> bo
         let data = datagrams
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("a server batch");
-        let batch = ServerBatch::decode(&data).expect("a valid server batch");
-        if wanted(&batch) {
+        if let ServerDatagram::Batch(batch) = ServerDatagram::decode(&data).expect("a valid server datagram")
+            && wanted(&batch)
+        {
             return batch;
         }
     }
@@ -534,9 +531,8 @@ fn empty_tick(frame: i32) -> Tick {
     }
 }
 
-/// A WebTransport client with the extension Pings gets the pings as datagrams from its handshake on, already in the
-/// lobby, and the stream carries no more pings. Its answers count for its connection quality: answers with a timestamp
-/// 1000 ms in the past make it poor.
+/// A WebTransport client gets the pings as datagrams, already in the lobby, and none on the stream. Its answers count
+/// for its connection quality: answers with a timestamp 1000 ms in the past make it poor.
 #[test]
 fn web_transport_pings_go_as_datagrams_in_the_lobby() {
     let Some(engine) = engine_dir() else { return };
@@ -565,13 +561,11 @@ fn web_transport_pings_go_as_datagrams_in_the_lobby() {
         }
     });
     let mut w = TestClient::from_stream(Box::new(session.stream));
-    w.web_transport_extensions = Some(compact::EXTENSION_PINGS.to_string());
     assert!(w.pump(VERSION, TestClient::joined));
-    let stream_pings = w.stream_pings;
     let poor = format!("ConnectionQuality@{}: Poor", w.index);
     assert!(w.pump(VERSION, |c| c.got(&poor)), "{:?}", w.messages);
     assert!(pings.load(Ordering::Relaxed) >= 3);
-    assert_eq!(w.stream_pings, stream_pings);
+    assert_eq!(w.stream_pings, 0);
 }
 
 /// A WebTransport client in a game with a TCP client. The TCP handshake offers WebTransport and the session's own

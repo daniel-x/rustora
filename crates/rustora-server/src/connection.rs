@@ -9,7 +9,7 @@
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -108,8 +108,6 @@ pub struct Connection {
     pub datagrams: Option<crate::datagrams::DatagramState>,
     connected_at: Instant,
     send: Option<Sender<Vec<u8>>>,
-    /// The writer thread pings on the stream; false once the pings go as datagrams.
-    stream_pings: Arc<AtomicBool>,
     last_received: Arc<AtomicU64>,
     bytes_received: Arc<AtomicU64>,
     bytes_sent: Arc<AtomicU64>,
@@ -131,7 +129,9 @@ fn ping_frame(now: u64) -> Vec<u8> {
 }
 
 impl Connection {
-    /// Starts the threads of `socket`, which comes from `origin`.
+    /// Starts the threads of `socket`, which comes from `origin`. The writer thread pings on the stream if
+    /// `stream_pings` is set; a WebTransport client gets the pings as datagrams instead.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         player_index: i32,
         auth_token: String,
@@ -140,6 +140,7 @@ impl Connection {
         events: Sender<Event>,
         start: Instant,
         is_multiplayer: bool,
+        stream_pings: bool,
     ) -> std::io::Result<Connection> {
         let writer_socket = socket.try_clone_stream()?;
         let (send, queue) = channel();
@@ -159,11 +160,9 @@ impl Connection {
             let _ = events.send(Event::Disconnect { player_index, reason });
         })?;
         let sent = bytes_sent.clone();
-        let stream_pings = Arc::new(AtomicBool::new(true));
-        let pings = stream_pings.clone();
         std::thread::Builder::new()
             .name(format!("Client write ({origin})"))
-            .spawn(move || write_loop(writer_socket, &queue, start, &sent, &pings))?;
+            .spawn(move || write_loop(writer_socket, &queue, start, &sent, stream_pings))?;
         Ok(Connection {
             player_index,
             auth_token,
@@ -178,7 +177,6 @@ impl Connection {
             datagrams: None,
             connected_at: Instant::now(),
             send: Some(send),
-            stream_pings,
             last_received,
             bytes_received,
             bytes_sent,
@@ -188,11 +186,6 @@ impl Connection {
     /// The bytes received from and sent to the client so far.
     pub fn traffic(&self) -> (u64, u64) {
         (self.bytes_received.load(Ordering::Relaxed), self.bytes_sent.load(Ordering::Relaxed))
-    }
-
-    /// Ends the pings on the stream, for a client that gets them as datagrams.
-    pub fn stop_stream_pings(&self) {
-        self.stream_pings.store(false, Ordering::Relaxed);
     }
 
     /// Queues `data` for sending; false once the connection is closed.
@@ -218,14 +211,14 @@ impl Connection {
 
 /// Sends queued data, and pings while `pings` is set, until the queue is closed or a write fails, then closes the
 /// socket, which also ends the read loop.
-fn write_loop(mut socket: Box<dyn ByteStream>, queue: &Receiver<Vec<u8>>, start: Instant, sent: &AtomicU64, pings: &AtomicBool) {
+fn write_loop(mut socket: Box<dyn ByteStream>, queue: &Receiver<Vec<u8>>, start: Instant, sent: &AtomicU64, pings: bool) {
     let mut next_ping = Instant::now() + PING_INTERVAL;
     loop {
         let data = match queue.recv_timeout(next_ping.saturating_duration_since(Instant::now())) {
             Ok(data) => data,
             Err(RecvTimeoutError::Timeout) => {
                 next_ping = Instant::now() + PING_INTERVAL;
-                if !pings.load(Ordering::Relaxed) {
+                if !pings {
                     continue;
                 }
                 ping_frame(run_time(start))

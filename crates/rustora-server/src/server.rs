@@ -704,7 +704,7 @@ impl Server {
         let now = Instant::now();
         let datagrams = self.conns.iter().filter_map(|c| c.datagrams.as_ref());
         datagrams
-            .flat_map(|d| [d.active.then(|| d.time_to_flush(now)).flatten(), d.time_to_ping(now)])
+            .flat_map(|d| [d.active.then(|| d.time_to_flush(now)).flatten(), Some(d.time_to_ping(now))])
             .flatten()
             .fold(Duration::from_secs(1), Duration::min)
     }
@@ -758,10 +758,7 @@ impl Server {
                 self.receive_orders(player_index, frame, &data, true);
             }
             Event::Ping { player_index, history, .. } => {
-                let datagram_pings = self
-                    .conn(player_index)
-                    .is_some_and(|c| c.datagrams.as_ref().is_some_and(|d| d.pings));
-                if !datagram_pings {
+                if self.conn(player_index).is_some_and(|c| c.datagrams.is_none()) {
                     self.receive_ping(player_index, &history);
                 }
             }
@@ -862,6 +859,7 @@ impl Server {
             self.events_tx.clone(),
             self.start,
             self.is_multiplayer(),
+            datagrams.is_none(),
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -919,13 +917,6 @@ impl Server {
                 return self.drop_client(player_index);
             }
         };
-        if handshake.has_web_transport_extension(rustora_net::compact::EXTENSION_PINGS)
-            && let Some(c) = self.conn_mut(player_index)
-            && let Some(d) = c.datagrams.as_mut()
-        {
-            d.enable_pings(Instant::now());
-            c.stop_stream_pings();
-        }
         let password = handshake.password.as_deref().unwrap_or("");
         if !self.settings.password.is_empty() && password != self.settings.password {
             let message = if password.is_empty() {
@@ -1384,14 +1375,9 @@ impl Server {
             Ok(rustora_net::compact::ClientDatagram::Batch(batch)) => return self.accept_batch(player_index, batch, data),
             Err(e) => return self.drop_malformed(player_index, &format!("a malformed datagram ({e})"), 0, data),
         };
-        let history = self
-            .conn_mut(player_index)
-            .and_then(|c| c.datagrams.as_mut())
-            .filter(|d| d.pings)
-            .map(|d| d.receive_pong(pong, received_ms));
-        match history {
-            Some(history) => self.receive_ping(player_index, &history),
-            None => self.drop_malformed(player_index, "a pong without ping datagrams", 0, data),
+        if let Some(d) = self.conn_mut(player_index).and_then(|c| c.datagrams.as_mut()) {
+            let history = d.receive_pong(pong, received_ms);
+            self.receive_ping(player_index, &history);
         }
     }
 

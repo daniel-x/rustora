@@ -119,11 +119,11 @@ player games run their server inside the client.
 
 Besides the OpenRA protocol on its TCP port, the server accepts WebTransport sessions on the UDP port with the same
 number, from any origin, so browser clients can connect too. In a game, these clients send and receive their orders
-as compact datagrams, which repeat what the other side has not acknowledged yet, and rustora clients get the pings as
-datagrams from the lobby on. rustora clients switch to
-WebTransport when a server offers it and stay on TCP otherwise; OpenRA clients and servers keep using TCP.
-`--disable-web-transport` turns it off, and `--web-transport-certificate <pem> --web-transport-key <pem>` replace
-the self-signed certificate. `docs/webtransport-protocol.md` describes the protocol.
+as compact datagrams, which repeat what the other side has not acknowledged yet, and the pings go as datagrams from
+the start of the session on. rustora clients switch to WebTransport when a server offers it and stay on TCP otherwise;
+OpenRA clients and servers keep using TCP. `--disable-web-transport` turns it off, and
+`--web-transport-certificate <pem> --web-transport-key <pem>` replace the self-signed certificate.
+`docs/webtransport-protocol.md` describes the protocol.
 
 ## Packaging
 

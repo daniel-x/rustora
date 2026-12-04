@@ -76,9 +76,6 @@ pub struct HandshakeResponse {
     pub orders_protocol: i32,
     pub fingerprint: Option<String>,
     pub auth_signature: Option<String>,
-    /// rustora: the comma separated extensions of the compact protocol that a client on a WebTransport session
-    /// supports, such as [`crate::compact::EXTENSION_PINGS`]. Servers that do not know the field ignore it.
-    pub web_transport_extensions: Option<String>,
     #[field(ignore)]
     pub client: Client,
 }
@@ -93,7 +90,6 @@ impl Default for HandshakeResponse {
             orders_protocol: HANDSHAKE_PROTOCOL,
             fingerprint: None,
             auth_signature: None,
-            web_transport_extensions: None,
             client: Client::default(),
         }
     }
@@ -101,7 +97,7 @@ impl Default for HandshakeResponse {
 
 impl HandshakeResponse {
     pub fn serialize(&self) -> String {
-        let mut fields = vec![
+        let fields = vec![
             field("Mod", &self.mod_id),
             field("Version", &self.version),
             field("Password", &self.password),
@@ -109,20 +105,10 @@ impl HandshakeResponse {
             field("AuthSignature", &self.auth_signature),
             MiniYamlNode::with_value_str("OrdersProtocol", self.orders_protocol.to_string()),
         ];
-        if self.web_transport_extensions.is_some() {
-            fields.push(field("WebTransportExtensions", &self.web_transport_extensions));
-        }
         nodes_to_string(&[
             MiniYamlNode::new("Handshake", MiniYaml::new(None, fields)),
             MiniYamlNode::new("Client", self.client.serialize().value),
         ])
-    }
-
-    /// Whether the client listed `extension` in `WebTransportExtensions`.
-    pub fn has_web_transport_extension(&self, extension: &str) -> bool {
-        self.web_transport_extensions
-            .as_deref()
-            .is_some_and(|list| list.split(',').any(|e| e.trim() == extension))
     }
 
     pub fn deserialize(data: &str, name: &str) -> Result<HandshakeResponse, NetError> {
@@ -185,22 +171,6 @@ mod tests {
         assert_eq!(back.web_transport_certificate_hash, offered.web_transport_certificate_hash);
         let old = HandshakeRequest::deserialize("Handshake:\n\tMod: ra\n\tFutureField: 1\n", "test").unwrap();
         assert_eq!(old.web_transport_port, 0);
-    }
-
-    #[test]
-    fn response_carries_the_extensions_only_when_set() {
-        let plain = HandshakeResponse::default();
-        assert!(!plain.serialize().contains("WebTransport"));
-        let back = HandshakeResponse::deserialize(&plain.serialize(), "test").unwrap();
-        assert!(!back.has_web_transport_extension("Pings"));
-        let with = HandshakeResponse {
-            web_transport_extensions: Some("Future, Pings".into()),
-            ..Default::default()
-        };
-        let back = HandshakeResponse::deserialize(&with.serialize(), "test").unwrap();
-        assert!(back.has_web_transport_extension("Pings"));
-        assert!(back.has_web_transport_extension("Future"));
-        assert!(!back.has_web_transport_extension("Ping"));
     }
 
     #[test]

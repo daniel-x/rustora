@@ -3,8 +3,8 @@
 rustora servers accept a second transport besides the OpenRA TCP protocol: WebTransport (HTTP/3 over QUIC). Browser
 clients can use it, as well as native clients. In a game, the orders travel as compact datagrams over an unreliable
 channel. Each message repeats what the other side has not acknowledged yet. The pings travel as datagrams from the
-handshake on, in the lobby and in the game. OpenRA has no such protocol. Its TCP
-protocol stays as it is, and TCP and WebTransport clients play in the same game.
+start of the session, in the lobby and in the game. OpenRA has no such protocol. Its TCP protocol stays as it is, and
+TCP and WebTransport clients play in the same game.
 
 The code is `crates/rustora-net/src/compact.rs` (messages), `crates/rustora-net/src/webtransport.rs` (sessions),
 `crates/rustora-server/src/datagrams.rs` (server side) and `crates/rustora-launch/src/net_client.rs` (native
@@ -20,10 +20,6 @@ client). Integers are little endian unless this document says varint.
   the session. If the session fails within 3 s, the client stays on TCP. Without the fields (an OpenRA server or an
   older rustora server) the client stays on TCP.
 - The `HandshakeRequest` on a WebTransport session has no WebTransport fields.
-- The client's `HandshakeResponse` on the session may list extensions of this protocol, comma separated, in the field
-  `WebTransportExtensions` of its `Handshake` node. The server uses an extension only for a client that lists it,
-  and servers that do not know the field ignore it. Extensions:
-  - `Pings`: pings as datagrams (see [Pings](#pings)).
 
 ## Session
 
@@ -40,17 +36,18 @@ client). Integers are little endian unless this document says varint.
   - server to client: `length:int32, client:int32, frame:int32, data`, where `length` counts frame and data;
   - client to server: `length:int32, frame:int32, data`.
 
-  Handshake, lobby, chat and all frame 0 orders always use the stream, and the pings do unless the client has the
-  extension `Pings`. A client that never sends a datagram plays its whole game over the stream, like a TCP client.
+  Handshake, lobby, chat and all frame 0 orders always use the stream, and the pings never do. A client that never
+  sends a batch datagram plays its whole game over the stream, like a TCP client.
 
 ## Pings
 
-The server pings each client once a second to measure its latency, like an OpenRA server. Without the extension
-`Pings`, the pings use the stream as in OpenRA: the server sends a frame 0 packet with the data `0x20, timestamp:int64`
-and the client answers with a frame 0 packet with the data `0x20, timestamp:int64, queue length:byte`.
+The server pings each client once a second to measure its latency, like an OpenRA server. On TCP the pings use the
+stream: the server sends a frame 0 packet with the data `0x20, timestamp:int64` and the client answers with a frame 0
+packet with the data `0x20, timestamp:int64, queue length:byte`.
 
-With the extension, the server sends no more pings on the stream once it has read the client's `HandshakeResponse`.
-It sends a ping datagram instead, also in the lobby, and the client answers each one with a pong datagram:
+On a WebTransport session the server sends no pings on the stream. From the start of the session it sends a ping
+datagram every second instead, also before the handshake and in the lobby, and the client answers each one with a
+pong datagram:
 
 ```
 ping      byte    3
@@ -64,7 +61,7 @@ queue     varint  the order queue length of OpenRA's ping answer, 0 to 255; rust
 - The server measures the round trip from its clock when the pong arrives, averages the last 15 round trips and
   derives the connection quality from them, like for pings on the stream. A lost ping or pong only misses a sample.
 - The client answers on the thread that runs the game, as OpenRA does, so that slow world ticks show in the latency.
-- A pong from a client without the extension, or a malformed one, is a protocol error.
+- A malformed pong is a protocol error.
 
 ## Datagrams in a game
 

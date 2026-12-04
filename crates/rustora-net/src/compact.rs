@@ -25,9 +25,6 @@ const SERVER_BATCH: u8 = 2;
 const PING: u8 = 3;
 const PONG: u8 = 4;
 
-/// The extension of a client that answers ping datagrams, in `WebTransportExtensions` of its `HandshakeResponse`.
-pub const EXTENSION_PINGS: &str = "Pings";
-
 /// The batch flag of a client batch whose first tick is the first tick the client sends at all.
 const FIRST_TICK: u64 = 1;
 

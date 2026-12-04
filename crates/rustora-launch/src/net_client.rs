@@ -175,11 +175,6 @@ impl Drop for NetworkConnection {
 
 impl NetworkConnection {
     /// Connects to `address` and reads the handshake version and the client index.
-    /// Whether the connection is a WebTransport session.
-    pub fn is_web_transport(&self) -> bool {
-        self.datagrams.is_some()
-    }
-
     pub fn connect(address: &str) -> Result<NetworkConnection, String> {
         NetworkConnection::connect_with_timeout(address, RECEIVE_TIMEOUT)
     }
@@ -663,9 +658,8 @@ impl LobbyScript<'_> {
     }
 }
 
-/// `UnitOrders.ProcessOrder` for `HandshakeRequest`. On a WebTransport session, the response lists the extensions
-/// of the compact protocol that the client supports.
-pub fn handshake_response(md: &ModData, request: &str, options: &JoinOptions, web_transport: bool) -> Result<RawOrder, String> {
+/// `UnitOrders.ProcessOrder` for `HandshakeRequest`.
+pub fn handshake_response(md: &ModData, request: &str, options: &JoinOptions) -> Result<RawOrder, String> {
     let request = HandshakeRequest::deserialize(request, "HandshakeRequest").map_err(|e| e.to_string())?;
     let color = options.color;
     let profile = options.local_profile.as_deref();
@@ -681,7 +675,6 @@ pub fn handshake_response(md: &ModData, request: &str, options: &JoinOptions, we
         orders_protocol: ORDERS_PROTOCOL,
         fingerprint,
         auth_signature,
-        web_transport_extensions: web_transport.then(|| compact::EXTENSION_PINGS.to_string()),
         client: Client {
             name: Some(options.name.clone()),
             preferred_color: color,
@@ -716,10 +709,7 @@ fn process_lobby_order(
     let text = order.target_string.as_deref().unwrap_or("");
     let parse = |t: &str| Session::deserialize(t, &order.order_string).map_err(|e| e.to_string());
     match order.order_string.as_str() {
-        "HandshakeRequest" => {
-            let response = handshake_response(md, text, options, connection.is_web_transport())?;
-            connection.send_immediate(vec![response]);
-        }
+        "HandshakeRequest" => connection.send_immediate(vec![handshake_response(md, text, options)?]),
         "ServerError" | "AuthenticationError" => return Err(format!("{}: {text}", order.order_string)),
         "SyncInfo" => *lobby = parse(text)?,
         "SyncLobbyClients" => lobby.clients = parse(text)?.clients,
