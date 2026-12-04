@@ -571,6 +571,34 @@ fn web_transport_pings_go_as_datagrams_in_the_lobby() {
     assert_eq!(w.stream_pings, 0);
 }
 
+/// SIGTERM ends an independent server like the end of its game: the server closes its WebTransport sessions, so
+/// their clients notice within moments instead of after the QUIC idle timeout of 30 s, and the process exits with 0
+/// instead of starting a new server instance.
+#[cfg(unix)]
+#[test]
+fn termination_signal_closes_web_transport_sessions() {
+    let Some(engine) = engine_dir() else { return };
+    let mut server = start_server(&engine, &[]);
+    let a = join(server.port);
+    let hash = a.request.clone().unwrap().web_transport_certificate_hash.unwrap();
+    let session = webtransport::connect("127.0.0.1", server.port, Some(&hash), READ_PATIENCE, |_| {}).unwrap();
+    let mut w = TestClient::from_stream(Box::new(session.stream));
+    assert!(w.pump(VERSION, TestClient::joined));
+    let pid = server.child.id().to_string();
+    assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+    let signalled = Instant::now();
+    assert!(!w.pump(VERSION, |_| false));
+    assert!(signalled.elapsed() < Duration::from_secs(5), "{:?}", signalled.elapsed());
+    let status = loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(signalled.elapsed() < READ_PATIENCE, "the server still runs");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{status}");
+}
+
 /// A WebTransport client in a game with a TCP client. The TCP handshake offers WebTransport and the session's own
 /// handshake does not. The first batch switches the WebTransport client to datagrams after a marker on the stream.
 /// Ticks and frames cross between the two transports and each arrives once, while batches get lost, repeated and

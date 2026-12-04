@@ -17,12 +17,16 @@
 //! [--require-authentication] [--profile-whitelist <id,id>] [--profile-blacklist <id,id>]
 //! [--player-profile-url <url>] [--server-advertise-url <url>] [--idle-timeout <seconds>]`.
 //! `--idle-timeout` drops lobby clients that sent no order for this long, 1800 seconds by default, 0 disables it.
+//! SIGTERM, SIGINT and SIGHUP end the server like the end of a dependent server's game, which closes the WebTransport
+//! sessions, so their clients notice at once; a second signal exits at once.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rustora_core::log_channels;
 use rustora_server::mod_info::ServerMod;
-use rustora_server::server::{Server, ServerSettings, ServerType};
+use rustora_server::server::{LocalConnector, Server, ServerSettings, ServerType};
 
 /// The start of the line that announces the port.
 const LISTENING_ON_PORT: &str = "Listening on port ";
@@ -62,6 +66,27 @@ fn exit_on_stdin_close() {
         log::logger().flush();
         std::process::exit(0);
     });
+}
+
+/// Ends the running server instance on SIGTERM, SIGINT or SIGHUP and sets `terminating`. Without a running instance,
+/// or on a second signal, the process exits at once.
+fn shut_down_on_signals(running: Arc<Mutex<Option<LocalConnector>>>, terminating: Arc<AtomicBool>) {
+    let installed = ctrlc::set_handler(move || {
+        let connector = running.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match connector {
+            Some(connector) if !terminating.swap(true, Ordering::Relaxed) => {
+                log::info!(target: "server", "Shutting down on a termination signal...");
+                connector.shutdown();
+            }
+            connector => {
+                log::logger().flush();
+                std::process::exit(if connector.is_some() { 1 } else { 0 });
+            }
+        }
+    });
+    if let Err(e) = installed {
+        log::warn!(target: "server", "No graceful shutdown on termination signals: {e}");
+    }
 }
 
 fn main() {
@@ -131,13 +156,18 @@ fn main() {
         log::info!(target: "server", "Starting independent server for mod: {mod_id}");
         println!("Starting independent server for mod: {mod_id}");
     }
+    let running = Arc::new(Mutex::new(None));
+    let terminating = Arc::new(AtomicBool::new(false));
+    shut_down_on_signals(running.clone(), terminating.clone());
     loop {
         let result = ServerMod::load(&engine, &support, &mod_id, &std::mem::take(&mut map_packages))
             .and_then(|game_mod| Server::new(settings.clone(), game_mod))
             .map(|mut server| {
                 settings.listen_port = server.settings.listen_port;
+                *running.lock().unwrap_or_else(|e| e.into_inner()) = Some(server.local_connector());
                 announce_port(settings.listen_port);
-                server.run()
+                server.run();
+                *running.lock().unwrap_or_else(|e| e.into_inner()) = None;
             });
         if let Err(e) = result {
             log::error!(target: "server", "server failed: {e}");
@@ -145,7 +175,7 @@ fn main() {
             eprintln!("server failed: {e}");
             std::process::exit(1);
         }
-        if !independent {
+        if !independent || terminating.load(Ordering::Relaxed) {
             log::logger().flush();
             return;
         }
