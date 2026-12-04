@@ -2,9 +2,9 @@
 
 rustora servers accept a second transport besides the OpenRA TCP protocol: WebTransport (HTTP/3 over QUIC). Browser
 clients can use it, as well as native clients. In a game, the orders travel as compact datagrams over an unreliable
-channel. Each message repeats what the other side has not acknowledged yet. The pings travel as datagrams from the
-start of the session, in the lobby and in the game. OpenRA has no such protocol. Its TCP protocol stays as it is, and
-TCP and WebTransport clients play in the same game.
+channel. Each message repeats what the other side has not acknowledged yet. The pings travel as datagrams after the
+handshake, in the lobby and in the game. OpenRA has no such protocol. Its TCP protocol stays as it is, and TCP and
+WebTransport clients play in the same game.
 
 The code is `crates/rustora-net/src/compact.rs` (messages), `crates/rustora-net/src/webtransport.rs` (sessions),
 `crates/rustora-server/src/datagrams.rs` (server side) and `crates/rustora-launch/src/net_client.rs` (native
@@ -45,9 +45,9 @@ The server pings each client once a second to measure its latency, like an OpenR
 stream: the server sends a frame 0 packet with the data `0x20, timestamp:int64` and the client answers with a frame 0
 packet with the data `0x20, timestamp:int64, queue length:byte`.
 
-On a WebTransport session the server sends no pings on the stream. From the start of the session it sends a ping
-datagram every second instead, also before the handshake and in the lobby, and the client answers each one with a
-pong datagram:
+On a WebTransport session the server sends no pings on the stream. Once it has accepted the client's
+`HandshakeResponse`, it sends a ping datagram at once and then every second, in the lobby and in the game, and the
+client answers each one with a pong datagram:
 
 ```
 ping      byte    3
@@ -61,7 +61,7 @@ queue     varint  the order queue length of OpenRA's ping answer, 0 to 255; rust
 - The server measures the round trip from its clock when the pong arrives, averages the last 15 round trips and
   derives the connection quality from them, like for pings on the stream. A lost ping or pong only misses a sample.
 - The client answers on the thread that runs the game, as OpenRA does, so that slow world ticks show in the latency.
-- A malformed pong is a protocol error.
+- A pong before the server accepted the handshake, or a malformed one, is a protocol error.
 
 ## Datagrams in a game
 

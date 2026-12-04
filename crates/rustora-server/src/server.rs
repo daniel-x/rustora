@@ -704,7 +704,7 @@ impl Server {
         let now = Instant::now();
         let datagrams = self.conns.iter().filter_map(|c| c.datagrams.as_ref());
         datagrams
-            .flat_map(|d| [d.active.then(|| d.time_to_flush(now)).flatten(), Some(d.time_to_ping(now))])
+            .flat_map(|d| [d.active.then(|| d.time_to_flush(now)).flatten(), d.time_to_ping(now)])
             .flatten()
             .fold(Duration::from_secs(1), Duration::min)
     }
@@ -1088,6 +1088,9 @@ impl Server {
         if let Some(c) = self.conn_mut(player_index) {
             c.validated = true;
             c.capture = None;
+            if let Some(d) = c.datagrams.as_mut() {
+                d.start_pings(Instant::now());
+            }
             log::info!(target: "server", "Client {player_index}: Accepted connection from {}.", c.origin);
         }
         if let Some(fingerprint) = self.lobby.clients.last().and_then(|c| c.fingerprint.as_deref()) {
@@ -1375,9 +1378,14 @@ impl Server {
             Ok(rustora_net::compact::ClientDatagram::Batch(batch)) => return self.accept_batch(player_index, batch, data),
             Err(e) => return self.drop_malformed(player_index, &format!("a malformed datagram ({e})"), 0, data),
         };
-        if let Some(d) = self.conn_mut(player_index).and_then(|c| c.datagrams.as_mut()) {
-            let history = d.receive_pong(pong, received_ms);
-            self.receive_ping(player_index, &history);
+        let history = self
+            .conn_mut(player_index)
+            .and_then(|c| c.datagrams.as_mut())
+            .filter(|d| d.pings_started())
+            .map(|d| d.receive_pong(pong, received_ms));
+        match history {
+            Some(history) => self.receive_ping(player_index, &history),
+            None => self.drop_malformed(player_index, "a pong before the handshake", 0, data),
         }
     }
 

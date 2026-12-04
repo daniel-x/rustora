@@ -531,8 +531,9 @@ fn empty_tick(frame: i32) -> Tick {
     }
 }
 
-/// A WebTransport client gets the pings as datagrams, already in the lobby, and none on the stream. Its answers count
-/// for its connection quality: answers with a timestamp 1000 ms in the past make it poor.
+/// A WebTransport client gets the pings as datagrams once its handshake is accepted, already in the lobby, and none on
+/// the stream. A client that waits 1.5 s with its handshake gets no ping in that time. Its answers count for its
+/// connection quality: answers with a timestamp 1000 ms in the past make it poor.
 #[test]
 fn web_transport_pings_go_as_datagrams_in_the_lobby() {
     let Some(engine) = engine_dir() else { return };
@@ -560,6 +561,8 @@ fn web_transport_pings_go_as_datagrams_in_the_lobby() {
             link.send(pong.encode());
         }
     });
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(pings.load(Ordering::Relaxed), 0);
     let mut w = TestClient::from_stream(Box::new(session.stream));
     assert!(w.pump(VERSION, TestClient::joined));
     let poor = format!("ConnectionQuality@{}: Poor", w.index);
