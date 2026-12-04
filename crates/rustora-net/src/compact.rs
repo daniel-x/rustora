@@ -5,12 +5,14 @@
 //! `docs/webtransport-protocol.md` specifies them; this module and the document must agree.
 //!
 //! In a game, a client sends a [`ClientBatch`] with the orders of all ticks that the server has not acknowledged yet,
-//! and the server answers each one with a [`ServerBatch`] that acknowledges the last tick it accepted and carries the
-//! frames for the client that the client has not acknowledged yet. Both travel as datagrams, or as a
-//! [`order_type::COMPACT`] packet on the reliable stream when they do not fit into a datagram.
+//! and the server sends [`ServerBatch`]es that acknowledge the last tick it accepted and carry the frames for the
+//! client that the client has not acknowledged yet. Both travel as datagrams, split into several when they do not fit
+//! into one. A tick or entry that alone does not fit into a datagram travels with the ones before it in an
+//! [`order_type::COMPACT`] packet on the reliable stream.
 
 use std::collections::VecDeque;
 
+use rustora_core::hash::HashMap;
 use rustora_core::world_types::{CPos, WPos};
 
 use crate::NetError;
@@ -21,7 +23,9 @@ use crate::order::{Packet, RawOrder, RawTarget, fields, order_type};
 pub const PROTOCOL_VERSION: i32 = 1;
 
 const CLIENT_BATCH: u8 = 1;
-const SERVER_BATCH: u8 = 2;
+/// The kind of a server batch. Kind 2 was the server batch of an earlier format and is no longer valid, so peers with
+/// that format reject the batches instead of misreading them.
+const SERVER_BATCH: u8 = 5;
 const PING: u8 = 3;
 const PONG: u8 = 4;
 
@@ -31,10 +35,23 @@ const FIRST_TICK: u64 = 1;
 /// The order flag of an order of type [`order_type::HANDSHAKE`], which carries only its name and target string.
 const HANDSHAKE_ORDER: u64 = 0x200;
 
-const PAYLOAD_ORDERS: u8 = 0;
-const PAYLOAD_SYNC: u8 = 1;
-const PAYLOAD_DISCONNECT: u8 = 2;
-const PAYLOAD_RAW: u8 = 3;
+const ENTRY_EMPTY_ORDERS: u8 = 0;
+const ENTRY_ORDERS: u8 = 1;
+const ENTRY_SYNC: u8 = 2;
+/// A sync entry with the sync hash and defeat state of the previous sync entry of its frame in the batch.
+const ENTRY_SAME_SYNC: u8 = 3;
+const ENTRY_DISCONNECT: u8 = 4;
+const ENTRY_RAW: u8 = 5;
+/// The bit of an entry head that marks a frame other than the predicted one.
+const EXPLICIT_FRAME: u8 = 8;
+/// The sender of an entry head that marks a client index in a varint after the head.
+const FROM_ESCAPE: u8 = 15;
+
+/// The classes of entries whose frames the encoding predicts separately: order frames carry the order latency, sync
+/// frames do not.
+const CLASS_ORDERS: usize = 0;
+const CLASS_SYNC: usize = 1;
+const CLASS_OTHER: usize = 2;
 
 const TARGET_ACTOR: u8 = 1;
 const TARGET_TERRAIN: u8 = 2;
@@ -458,67 +475,186 @@ impl Payload {
             Payload::Raw(data) => data.clone(),
         }
     }
+}
 
-    fn write(&self, w: &mut Writer) {
-        match self {
-            Payload::Orders(orders) => {
-                w.u8(PAYLOAD_ORDERS);
-                write_orders(w, orders);
-            }
-            Payload::Sync { sync_hash, defeat_state } => {
-                w.u8(PAYLOAD_SYNC);
-                w.i32(*sync_hash);
-                w.uvar(*defeat_state);
-            }
-            Payload::Disconnect { client_id } => {
-                w.u8(PAYLOAD_DISCONNECT);
-                w.uvar(*client_id as u32 as u64);
-            }
-            Payload::Raw(data) => {
-                w.u8(PAYLOAD_RAW);
-                w.uvar(data.len() as u64);
-                w.data.extend_from_slice(data);
-            }
+/// What the previous entries of a server batch predict about the next one: its frame, and the sync hash and defeat
+/// state of its frame. Each batch starts without predictions.
+#[derive(Default)]
+struct EntryContext {
+    /// The frame of the last entry of each sender and class.
+    sender_frames: HashMap<(i32, usize), i32>,
+    /// The frame of the last entry of each class.
+    class_frames: [Option<i32>; 3],
+    last_frame: Option<i32>,
+    /// The sync hash and defeat state of the last sync entry of each frame.
+    syncs: HashMap<i32, (i32, u64)>,
+}
+
+impl EntryContext {
+    /// The predicted frame of the next entry of `from` in `class`: the previous frame of that sender and class plus
+    /// one, else the frame of the previous entry of that class, else the frame of the previous entry, else 0.
+    fn predicted_frame(&self, from: i32, class: usize) -> i64 {
+        match self.sender_frames.get(&(from, class)) {
+            Some(&frame) => frame as i64 + 1,
+            None => self.class_frames[class].or(self.last_frame).unwrap_or(0) as i64,
         }
     }
 
-    fn read(r: &mut Reader<'_>) -> Result<Payload, NetError> {
-        Ok(match r.u8()? {
-            PAYLOAD_ORDERS => Payload::Orders(read_orders(r)?),
-            PAYLOAD_SYNC => Payload::Sync {
-                sync_hash: r.i32()?,
-                defeat_state: r.uvar()?,
-            },
-            PAYLOAD_DISCONNECT => Payload::Disconnect {
-                client_id: read_u32(r)? as i32,
-            },
-            PAYLOAD_RAW => {
-                let n = read_count(r)?;
-                Payload::Raw(r.bytes(n)?.to_vec())
-            }
-            _ => return Err(invalid("unknown payload kind")),
-        })
+    fn record(&mut self, from: i32, class: usize, frame: i32, payload: &Payload) {
+        self.sender_frames.insert((from, class), frame);
+        self.class_frames[class] = Some(frame);
+        self.last_frame = Some(frame);
+        if let Payload::Sync { sync_hash, defeat_state } = payload {
+            self.syncs.insert(frame, (*sync_hash, *defeat_state));
+        }
     }
+}
+
+/// Writes an entry of a server batch: a head byte with the kind, the explicit frame bit and the sender, then the
+/// sender beyond 14, the frame when it differs from the predicted one, and the data of the kind.
+fn write_entry(w: &mut Writer, e: &Entry, ctx: &mut EntryContext) {
+    let (kind, class) = match &e.payload {
+        Payload::Orders(orders) if orders.is_empty() => (ENTRY_EMPTY_ORDERS, CLASS_ORDERS),
+        Payload::Orders(_) => (ENTRY_ORDERS, CLASS_ORDERS),
+        Payload::Sync { sync_hash, defeat_state } if ctx.syncs.get(&e.frame) == Some(&(*sync_hash, *defeat_state)) => {
+            (ENTRY_SAME_SYNC, CLASS_SYNC)
+        }
+        Payload::Sync { .. } => (ENTRY_SYNC, CLASS_SYNC),
+        Payload::Disconnect { .. } => (ENTRY_DISCONNECT, CLASS_OTHER),
+        Payload::Raw(_) => (ENTRY_RAW, CLASS_OTHER),
+    };
+    let delta = e.frame as i64 - ctx.predicted_frame(e.from, class);
+    let from = u8::try_from(e.from).ok().filter(|&f| f < FROM_ESCAPE).unwrap_or(FROM_ESCAPE);
+    w.u8(kind | if delta == 0 { 0 } else { EXPLICIT_FRAME } | from << 4);
+    if from == FROM_ESCAPE {
+        w.uvar(e.from as u32 as u64);
+    }
+    if delta != 0 {
+        w.ivar(delta);
+    }
+    match &e.payload {
+        Payload::Orders(orders) if kind == ENTRY_ORDERS => write_orders(w, orders),
+        Payload::Sync { sync_hash, defeat_state } if kind == ENTRY_SYNC => {
+            w.i32(*sync_hash);
+            w.uvar(*defeat_state);
+        }
+        Payload::Disconnect { client_id } => w.uvar(*client_id as u32 as u64),
+        Payload::Raw(data) => {
+            w.uvar(data.len() as u64);
+            w.data.extend_from_slice(data);
+        }
+        Payload::Orders(_) | Payload::Sync { .. } => {}
+    }
+    ctx.record(e.from, class, e.frame, &e.payload);
+}
+
+/// Reads an entry that [`write_entry`] wrote, with the sequence number `seq`.
+fn read_entry(r: &mut Reader<'_>, seq: u64, ctx: &mut EntryContext) -> Result<Entry, NetError> {
+    let head = r.u8()?;
+    let kind = head & 7;
+    let class = match kind {
+        ENTRY_EMPTY_ORDERS | ENTRY_ORDERS => CLASS_ORDERS,
+        ENTRY_SYNC | ENTRY_SAME_SYNC => CLASS_SYNC,
+        ENTRY_DISCONNECT | ENTRY_RAW => CLASS_OTHER,
+        _ => return Err(invalid("unknown entry kind")),
+    };
+    let from = match head >> 4 {
+        FROM_ESCAPE => read_u32(r)? as i32,
+        from => from as i32,
+    };
+    let delta = match head & EXPLICIT_FRAME {
+        0 => 0,
+        _ => match r.ivar()? {
+            0 => return Err(invalid("an explicit frame equal to the predicted one")),
+            delta => delta,
+        },
+    };
+    let frame = ctx
+        .predicted_frame(from, class)
+        .checked_add(delta)
+        .and_then(|f| i32::try_from(f).ok())
+        .ok_or_else(|| invalid("frame beyond 32 bits"))?;
+    let payload = match kind {
+        ENTRY_EMPTY_ORDERS => Payload::Orders(Vec::new()),
+        ENTRY_ORDERS => match read_orders(r)? {
+            orders if orders.is_empty() => return Err(invalid("an orders entry without orders")),
+            orders => Payload::Orders(orders),
+        },
+        ENTRY_SYNC => Payload::Sync {
+            sync_hash: r.i32()?,
+            defeat_state: r.uvar()?,
+        },
+        ENTRY_SAME_SYNC => {
+            let (sync_hash, defeat_state) = *ctx
+                .syncs
+                .get(&frame)
+                .ok_or_else(|| invalid("a repeated sync without a previous sync of its frame"))?;
+            Payload::Sync { sync_hash, defeat_state }
+        }
+        ENTRY_DISCONNECT => Payload::Disconnect {
+            client_id: read_u32(r)? as i32,
+        },
+        _ => {
+            let n = read_count(r)?;
+            Payload::Raw(r.bytes(n)?.to_vec())
+        }
+    };
+    ctx.record(from, class, frame, &payload);
+    Ok(Entry { seq, from, frame, payload })
+}
+
+fn write_tick(w: &mut Writer, tick: &Tick) {
+    write_orders(w, &tick.orders);
+    w.uvar(tick.syncs.len() as u64);
+    for s in &tick.syncs {
+        w.ivar(s.frame as i64 - tick.frame as i64);
+        w.i32(s.sync_hash);
+        w.uvar(s.defeat_state);
+    }
+}
+
+/// Encodes the longest prefix of `items` that fits into `max` bytes together with its header `header(count)`.
+/// Returns the header followed by the items, and the count.
+fn encode_prefix<T>(
+    items: &[T],
+    max: usize,
+    header: impl Fn(usize) -> Vec<u8>,
+    mut write: impl FnMut(&mut Writer, &T),
+) -> (Vec<u8>, usize) {
+    let mut body = Writer::default();
+    let mut count = 0;
+    for item in items {
+        let before = body.data.len();
+        write(&mut body, item);
+        if header(count + 1).len() + body.data.len() > max {
+            body.data.truncate(before);
+            break;
+        }
+        count += 1;
+    }
+    let mut data = header(count);
+    data.extend_from_slice(&body.data);
+    (data, count)
 }
 
 impl ClientBatch {
     pub fn encode(&self) -> Vec<u8> {
-        let mut w = Writer::default();
-        w.u8(CLIENT_BATCH);
-        w.uvar(self.ack_seq);
-        w.uvar(if self.first { FIRST_TICK } else { 0 });
-        w.ivar(self.ticks.first().map_or(0, |t| t.frame) as i64);
-        w.uvar(self.ticks.len() as u64);
-        for tick in &self.ticks {
-            write_orders(&mut w, &tick.orders);
-            w.uvar(tick.syncs.len() as u64);
-            for s in &tick.syncs {
-                w.ivar(s.frame as i64 - tick.frame as i64);
-                w.i32(s.sync_hash);
-                w.uvar(s.defeat_state);
-            }
-        }
-        w.data
+        ClientBatch::encode_limited(self.ack_seq, self.first, &self.ticks, usize::MAX).0
+    }
+
+    /// The encoding of the batch of the first of `ticks` that fit into `max` bytes, and the number of these ticks.
+    /// `first` marks the first of `ticks` as the first tick the client sends at all.
+    pub fn encode_limited(ack_seq: u64, first: bool, ticks: &[Tick], max: usize) -> (Vec<u8>, usize) {
+        let header = |count: usize| {
+            let mut w = Writer::default();
+            w.u8(CLIENT_BATCH);
+            w.uvar(ack_seq);
+            w.uvar(if first { FIRST_TICK } else { 0 });
+            w.ivar(ticks.first().filter(|_| count > 0).map_or(0, |t| t.frame) as i64);
+            w.uvar(count as u64);
+            w.data
+        };
+        encode_prefix(ticks, max, header, write_tick)
     }
 
     pub fn decode(data: &[u8]) -> Result<ClientBatch, NetError> {
@@ -562,21 +698,26 @@ impl ClientBatch {
 
 impl ServerBatch {
     pub fn encode(&self) -> Vec<u8> {
-        let mut w = Writer::default();
-        w.u8(SERVER_BATCH);
-        w.ivar(self.ack_tick as i64);
-        w.uvar(self.order_latency as u32 as u64);
-        w.uvar(self.entries.len() as u64);
-        let (mut seq, mut frame) = (0u64, 0i64);
-        for e in &self.entries {
-            w.uvar(e.seq - seq);
-            w.uvar(e.from as u32 as u64);
-            w.ivar(e.frame as i64 - frame);
-            e.payload.write(&mut w);
-            seq = e.seq;
-            frame = e.frame as i64;
-        }
-        w.data
+        ServerBatch::encode_limited(self.ack_tick, self.order_latency, &self.entries, usize::MAX).0
+    }
+
+    /// The encoding of the batch of the first of `entries` that fit into `max` bytes, and the number of these entries.
+    /// The entries have consecutive sequence numbers.
+    pub fn encode_limited(ack_tick: i32, order_latency: i32, entries: &[Entry], max: usize) -> (Vec<u8>, usize) {
+        debug_assert!(entries.windows(2).all(|e| e[1].seq == e[0].seq + 1));
+        let header = |count: usize| {
+            let mut w = Writer::default();
+            w.u8(SERVER_BATCH);
+            w.ivar(ack_tick as i64);
+            w.uvar(order_latency as u32 as u64);
+            w.uvar(count as u64);
+            if let Some(e) = entries.first().filter(|_| count > 0) {
+                w.uvar(e.seq);
+            }
+            w.data
+        };
+        let mut ctx = EntryContext::default();
+        encode_prefix(entries, max, header, |w, e| write_entry(w, e, &mut ctx))
     }
 
     pub fn decode(data: &[u8]) -> Result<ServerBatch, NetError> {
@@ -587,23 +728,14 @@ impl ServerBatch {
         let ack_tick = read_i32(&mut r)?;
         let order_latency = read_u32(&mut r)? as i32;
         let n = read_count(&mut r)?;
-        let (mut seq, mut frame) = (0u64, 0i32);
-        let mut entries = Vec::with_capacity(n);
-        for _ in 0..n {
-            let step = r.uvar()?;
-            if step == 0 {
-                return Err(invalid("entry sequence numbers that do not increase"));
-            }
-            seq = seq.checked_add(step).ok_or_else(|| invalid("sequence overflow"))?;
-            let from = read_u32(&mut r)? as i32;
-            frame = frame.checked_add(read_i32(&mut r)?).ok_or_else(|| invalid("frame overflow"))?;
-            entries.push(Entry {
-                seq,
-                from,
-                frame,
-                payload: Payload::read(&mut r)?,
-            });
+        let first_seq = if n == 0 { 1 } else { r.uvar()? };
+        if first_seq == 0 || first_seq.checked_add(n as u64).is_none() {
+            return Err(invalid("entry sequence numbers out of range"));
         }
+        let mut ctx = EntryContext::default();
+        let entries = (first_seq..first_seq + n as u64)
+            .map(|seq| read_entry(&mut r, seq, &mut ctx))
+            .collect::<Result<Vec<_>, NetError>>()?;
         if r.remaining() != 0 {
             return Err(invalid("data after the batch"));
         }
@@ -750,10 +882,14 @@ impl TickSender {
         }
     }
 
-    /// The batch of all pending ticks for the reliable stream, after which they are no longer pending.
-    pub fn take_for_stream(&mut self, ack_seq: u64) -> ClientBatch {
-        let batch = self.batch(ack_seq);
-        self.pending.clear();
+    /// The batch of the pending ticks up to `frame` for the reliable stream, after which they are no longer pending.
+    pub fn take_for_stream_through(&mut self, frame: i32, ack_seq: u64) -> ClientBatch {
+        let n = self.pending.iter().take_while(|t| t.frame <= frame).count();
+        let batch = ClientBatch {
+            ack_seq,
+            first: !self.sent_before,
+            ticks: self.pending.drain(..n).collect(),
+        };
         self.sent_before = true;
         batch
     }
@@ -848,13 +984,20 @@ impl EntrySender {
         !self.pending.is_empty()
     }
 
+    /// The sequence number of the oldest pending entry.
+    pub fn first_pending(&self) -> Option<u64> {
+        self.pending.front().map(|e| e.seq)
+    }
+
     pub fn pending(&self) -> Vec<Entry> {
         self.pending.iter().cloned().collect()
     }
 
-    /// The pending entries for the reliable stream, after which they are no longer pending.
-    pub fn take_for_stream(&mut self) -> Vec<Entry> {
-        self.pending.drain(..).collect()
+    /// The pending entries up to sequence number `seq` for the reliable stream, after which they are no longer
+    /// pending. The entries after them stay pending, so the pending entries keep consecutive sequence numbers.
+    pub fn take_for_stream_through(&mut self, seq: u64) -> Vec<Entry> {
+        let n = self.pending.iter().take_while(|e| e.seq <= seq).count();
+        self.pending.drain(..n).collect()
     }
 }
 
@@ -1027,31 +1170,119 @@ mod tests {
             ],
         };
         assert_eq!(ClientBatch::decode(&client.encode()).unwrap(), client);
-        let server = ServerBatch {
-            ack_tick: 1001,
-            order_latency: 2,
-            entries: vec![
-                Entry {
-                    seq: 5,
-                    from: 2,
-                    frame: 1003,
-                    payload: Payload::Orders(orders()),
-                },
-                Entry {
-                    seq: 9,
-                    from: 0,
-                    frame: 1001,
-                    payload: Payload::Disconnect { client_id: 3 },
-                },
-                Entry {
-                    seq: 10,
-                    from: 4,
-                    frame: 1002,
-                    payload: Payload::Raw(vec![1, 2, 3]),
-                },
-            ],
-        };
+        let entries = [
+            (2, 1003, Payload::Orders(orders())),
+            (0, 1001, Payload::Disconnect { client_id: 3 }),
+            (4, 1002, Payload::Raw(vec![1, 2, 3])),
+            (2, 1004, Payload::Orders(Vec::new())),
+            (2, 1000, sync(-7, 1 << 40)),
+            (14, 1000, sync(-7, 1 << 40)),
+            (15, 1000, sync(-7, 2)),
+            (300, 1000, sync(-7, 2)),
+            (-1, 999, Payload::Orders(Vec::new())),
+            (300, 1001, sync(8, 0)),
+            (2, 1001, sync(8, 0)),
+            (4, 1003, Payload::Orders(Vec::new())),
+        ];
+        let server = server_batch(5, entries.to_vec());
         assert_eq!(ServerBatch::decode(&server.encode()).unwrap(), server);
+        let empty = server_batch(1, Vec::new());
+        assert_eq!(empty.encode().len(), 5);
+        assert_eq!(ServerBatch::decode(&empty.encode()).unwrap(), empty);
+    }
+
+    fn sync(sync_hash: i32, defeat_state: u64) -> Payload {
+        Payload::Sync { sync_hash, defeat_state }
+    }
+
+    /// A server batch with the entries of `(from, frame, payload)`, numbered from `first_seq`.
+    fn server_batch(first_seq: u64, entries: Vec<(i32, i32, Payload)>) -> ServerBatch {
+        ServerBatch {
+            ack_tick: 1001,
+            order_latency: 3,
+            entries: (first_seq..)
+                .zip(entries)
+                .map(|(seq, (from, frame, payload))| Entry { seq, from, frame, payload })
+                .collect(),
+        }
+    }
+
+    /// The entries of `frames` net frames of a game of 8 clients without orders and desyncs, as one of them gets them:
+    /// for each of the other 7 clients, its order frame and its sync frame of each net frame.
+    fn quiet_game_entries(frames: i32) -> Vec<(i32, i32, Payload)> {
+        (500..500 + frames)
+            .flat_map(|frame| {
+                (2..9).flat_map(move |from| [(from, frame + 3, Payload::Orders(Vec::new())), (from, frame, sync(frame * 7919, 0))])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_quiet_net_frame_of_eight_clients_takes_a_few_bytes() {
+        let one = server_batch(4000, quiet_game_entries(1)).encode().len();
+        let four = server_batch(4000, quiet_game_entries(4)).encode().len();
+        assert_eq!(four - one, 3 * 19);
+        assert!(one <= 40, "{one}");
+    }
+
+    #[test]
+    fn malformed_entries_are_rejected() {
+        let batch = |entries: &[u8]| {
+            let mut data = vec![SERVER_BATCH, 0, 0, 1, 1];
+            data.extend_from_slice(entries);
+            ServerBatch::decode(&data)
+        };
+        assert!(batch(&[ENTRY_EMPTY_ORDERS | 2 << 4]).is_ok());
+        assert!(batch(&[6]).is_err());
+        assert!(batch(&[ENTRY_SAME_SYNC]).is_err());
+        assert!(batch(&[ENTRY_ORDERS, 0]).is_err());
+        assert!(batch(&[ENTRY_EMPTY_ORDERS | EXPLICIT_FRAME, 0]).is_err());
+        assert!(batch(&[ENTRY_EMPTY_ORDERS | EXPLICIT_FRAME, 0x80, 0x80, 0x80, 0x80, 0x10]).is_err());
+        assert!(ServerBatch::decode(&[SERVER_BATCH, 0, 0, 1, 0, ENTRY_EMPTY_ORDERS]).is_err());
+        assert!(ServerBatch::decode(&[2, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn large_batches_split_into_datagrams_that_arrive_in_order() {
+        let mut sender = EntrySender::default();
+        for (from, frame, payload) in quiet_game_entries(60) {
+            sender.push(from, frame, payload);
+        }
+        let pending = sender.pending();
+        let mut datagrams = Vec::new();
+        let mut start = 0;
+        while start < pending.len() {
+            let (datagram, n) = ServerBatch::encode_limited(7, 3, &pending[start..], 200);
+            assert!(n > 0 && datagram.len() <= 200);
+            datagrams.push(ServerBatch::decode(&datagram).unwrap());
+            start += n;
+        }
+        assert!(datagrams.len() > 3);
+        let mut receiver = EntryReceiver::default();
+        assert!(receiver.accept(datagrams[1].entries.clone()).is_empty());
+        for d in &datagrams {
+            receiver.accept(d.entries.clone());
+        }
+        assert_eq!(receiver.ack_seq(), pending.len() as u64);
+        let accepted: Vec<Entry> = datagrams.into_iter().flat_map(|d| d.entries).collect();
+        assert_eq!(accepted, pending);
+    }
+
+    #[test]
+    fn an_entry_too_large_for_a_datagram_takes_the_ones_before_it_to_the_stream() {
+        let mut sender = EntrySender::default();
+        sender.push(2, 10, Payload::Orders(Vec::new()));
+        sender.push(2, 11, Payload::Raw(vec![0; 300]));
+        sender.push(2, 12, Payload::Orders(Vec::new()));
+        let pending = sender.pending();
+        assert_eq!(ServerBatch::encode_limited(0, 3, &pending, 100).1, 1);
+        assert_eq!(ServerBatch::encode_limited(0, 3, &pending[1..], 100).1, 0);
+        let stream = sender.take_for_stream_through(pending[1].seq);
+        assert_eq!(stream, pending[..2]);
+        assert_eq!(sender.pending(), pending[2..]);
+        let (datagram, n) = ServerBatch::encode_limited(0, 3, &sender.pending(), 100);
+        assert_eq!(n, 1);
+        assert_eq!(ServerBatch::decode(&datagram).unwrap().entries, pending[2..]);
     }
 
     #[test]
@@ -1152,15 +1383,35 @@ mod tests {
         let mut receiver = TickReceiver::default();
         sender.push(tick(1));
         sender.push(tick(2));
-        let stream = sender.take_for_stream(0);
         sender.push(tick(3));
+        let stream = sender.take_for_stream_through(2, 0);
+        assert!(stream.first);
+        sender.push(tick(4));
         let datagram = sender.batch(0);
         assert!(!datagram.first);
+        assert_eq!(datagram.ticks.len(), 2);
         assert!(receiver.accept(datagram.clone()).is_empty());
         assert_eq!(receiver.accept(stream).len(), 2);
-        assert_eq!(receiver.accept(datagram).len(), 1);
-        assert_eq!(sender.acknowledge(3), [1, 2, 3]);
+        assert_eq!(receiver.accept(datagram).len(), 2);
+        assert_eq!(sender.acknowledge(4), [1, 2, 3, 4]);
         assert!(!sender.has_pending());
+    }
+
+    #[test]
+    fn large_client_batches_split_and_only_the_first_part_is_first() {
+        let ticks: Vec<Tick> = (1..=40).map(tick).collect();
+        let (datagram, n) = ClientBatch::encode_limited(9, true, &ticks, 60);
+        assert!(n > 1 && n < ticks.len() && datagram.len() <= 60);
+        let first = ClientBatch::decode(&datagram).unwrap();
+        let (datagram, m) = ClientBatch::encode_limited(9, false, &ticks[n..], 60);
+        let second = ClientBatch::decode(&datagram).unwrap();
+        assert_eq!(first.ticks, ticks[..n]);
+        assert_eq!(second.ticks, ticks[n..n + m]);
+        let mut receiver = TickReceiver::default();
+        assert!(receiver.accept(second.clone()).is_empty());
+        assert_eq!(receiver.accept(first).len(), n);
+        assert_eq!(receiver.accept(second).len(), m);
+        assert_eq!(ClientBatch::encode_limited(9, true, &ticks, 5).1, 0);
     }
 
     #[test]
@@ -1184,7 +1435,7 @@ mod tests {
         }
         let first = sender.pending();
         sender.push(2, 4, Payload::Orders(Vec::new()));
-        let stream = sender.take_for_stream();
+        let stream = sender.take_for_stream_through(4);
         sender.push(2, 5, Payload::Orders(Vec::new()));
         let datagram = sender.pending();
         assert!(receiver.accept(datagram.clone()).is_empty());

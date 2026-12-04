@@ -691,6 +691,71 @@ fn web_transport_client_plays_with_a_tcp_client_over_datagrams() {
     assert_eq!(frames, [4, 5, 6, 7]);
 }
 
+/// A WebTransport client in a game with two TCP clients gets a batch when all clients have sent their orders for a
+/// frame, with the frames of both TCP clients, instead of a batch for each arriving frame. When one TCP client stops
+/// sending, the frames of the other still arrive, after the coalescing time of two net frames (80 ms).
+#[test]
+fn web_transport_client_gets_a_batch_per_complete_frame() {
+    let Some(engine) = engine_dir() else { return };
+    let server = start_server(&engine, &[]);
+    let mut a = join(server.port);
+    let mut b = join(server.port);
+    let hash = a.request.clone().unwrap().web_transport_certificate_hash.unwrap();
+    let (datagram_sender, datagrams) = channel();
+    let session = webtransport::connect("127.0.0.1", server.port, Some(&hash), READ_PATIENCE, move |d| {
+        let _ = datagram_sender.send(d);
+    })
+    .unwrap();
+    let link = session.datagrams;
+    let mut w = TestClient::from_stream(Box::new(session.stream));
+    assert!(w.pump(VERSION, TestClient::joined));
+    for c in [&mut w, &mut b] {
+        c.command("spectate");
+        c.command("state NotReady");
+    }
+    let (a_index, b_index, w_index) = (a.index, b.index, w.index);
+    assert!(a.pump(VERSION, |c| {
+        [b_index, w_index].iter().all(|&i| {
+            c.lobby
+                .client_with_index(i)
+                .is_some_and(|x| x.is_observer() && x.state == ClientState::NotReady)
+        })
+    }));
+    a.command("spectate");
+    a.command("slot_bot Multi0 0 normal");
+    assert!(a.pump(VERSION, |c| c.lobby.client_in_slot("Multi0").is_some()));
+    a.command("state Ready");
+    for c in [&mut a, &mut b, &mut w] {
+        assert!(c.pump(VERSION, |c| c.got("StartGame") && c.frames.len() >= 9));
+    }
+
+    let send = |batch: ClientBatch| assert!(link.send(batch.encode()));
+    send(ClientBatch {
+        ack_seq: 0,
+        first: true,
+        ticks: vec![empty_tick(1)],
+    });
+    assert_eq!(next_batch(&datagrams, |batch| batch.ack_tick == 1).entries, []);
+    let has = |batch: &ServerBatch, from: i32, frame: i32| batch.entries.iter().any(|e| e.from == from && e.frame == frame);
+    a.send_packet(1, &[]);
+    std::thread::sleep(Duration::from_millis(20));
+    b.send_packet(1, &[]);
+    let batch = next_batch(&datagrams, |batch| has(batch, a_index, 4));
+    assert!(has(&batch, b_index, 4), "{batch:?}");
+
+    send(ClientBatch {
+        ack_seq: batch.entries.last().unwrap().seq,
+        first: false,
+        ticks: Vec::new(),
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    let sent = Instant::now();
+    a.send_packet(2, &[]);
+    let batch = next_batch(&datagrams, |batch| has(batch, a_index, 5));
+    assert!(!has(&batch, b_index, 5));
+    assert!(sent.elapsed() >= Duration::from_millis(60), "{:?}", sent.elapsed());
+}
+
 /// The attack of 2026-11-28: a connection that skips the handshake, and then a validated client, send a malformed
 /// order packet. The server drops both and forwards neither.
 #[test]

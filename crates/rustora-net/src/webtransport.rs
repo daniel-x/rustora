@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use wtransport::endpoint::endpoint_side::Server;
+use wtransport::quinn;
 use wtransport::tls::Sha256Digest;
 use wtransport::{ClientConfig, Connection, Endpoint, Identity, RecvStream, SendStream, ServerConfig};
 
@@ -30,6 +31,10 @@ const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a closed stream waits for the peer to close the session, so the last data still arrives.
 const LINGER: Duration = Duration::from_secs(3);
 const READ_BUFFER: usize = 16384;
+/// The most bytes of datagrams that QUIC queues for sending, instead of 1 MiB. Beyond that it drops the oldest ones.
+/// Each batch of the game protocol repeats what older batches carried, so old queued datagrams would only delay the
+/// newest one. The queue holds one batch of 4 datagrams of the largest size.
+const DATAGRAM_SEND_BUFFER: usize = 8192;
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -167,14 +172,24 @@ async fn make_identity(certificate: &Certificate) -> Result<Identity, String> {
     }
 }
 
+/// The QUIC transport settings of both sides: the keep-alive, the idle timeout and the datagram send queue.
+fn transport_config() -> Result<Arc<quinn::TransportConfig>, String> {
+    let idle_timeout = quinn::IdleTimeout::try_from(IDLE_TIMEOUT).map_err(|e| e.to_string())?;
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .keep_alive_interval(Some(KEEP_ALIVE))
+        .max_idle_timeout(Some(idle_timeout))
+        .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
+    Ok(Arc::new(transport))
+}
+
 fn server_config(port: u16, identity: &Identity) -> Result<ServerConfig, String> {
-    Ok(ServerConfig::builder()
+    let mut config = ServerConfig::builder()
         .with_bind_default(port)
         .with_identity(identity.clone_identity())
-        .keep_alive_interval(Some(KEEP_ALIVE))
-        .max_idle_timeout(Some(IDLE_TIMEOUT))
-        .map_err(|e| e.to_string())?
-        .build())
+        .build();
+    config.quic_config_mut().transport_config(transport_config()?);
+    Ok(config)
 }
 
 /// The hex hash of the certificate of a self-signed identity, `None` for a certificate from files.
@@ -289,11 +304,8 @@ pub fn connect(
         }
         None => builder.with_native_certs(),
     };
-    let config = builder
-        .keep_alive_interval(Some(KEEP_ALIVE))
-        .max_idle_timeout(Some(IDLE_TIMEOUT))
-        .map_err(|e| e.to_string())?
-        .build();
+    let mut config = builder.build();
+    config.quic_config_mut().transport_config(transport_config()?);
     let url = if host.contains(':') {
         format!("https://[{host}]:{port}/")
     } else {

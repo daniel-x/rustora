@@ -90,41 +90,73 @@ ticks     count times: orders, then
   since the previous tick.
 - The client repeats in each batch all ticks that the server has not acknowledged, together with new ones.
 - The server accepts a tick once, and only the next tick after the last accepted one, so lost and reordered batches
-  change nothing. The first tick of a client needs flag bit 0.
+  change nothing. The first tick of a client needs flag bit 0. A batch split into several datagrams sets it only in
+  the datagram with that tick.
 
 ### Server batch
 
 ```
-kind      byte    2
-ack_tick  zigzag  the last tick the server accepted from this client, 0 for none
-latency   varint  the order latency: the orders of tick t execute at frame t + latency
-count     varint  entries, with increasing sequence numbers
-entries   count times:
-            seq      varint  step from the previous entry's number (the first from 0), at least 1
-            from     varint  the client index of the frame, 0 for the server
-            frame    zigzag  step from the previous entry's frame (the first from 0)
-            payload  byte kind, then:
-                       0 orders
-                       1 sync: sync hash (int32), defeat state (varint)
-                       2 disconnect: client index (varint)
-                       3 raw: length (varint) and the OpenRA frame data as it is
+kind       byte    5 (kind 2 is not valid; it was the server batch of an earlier format)
+ack_tick   zigzag  the last tick the server accepted from this client, 0 for none
+latency    varint  the order latency: the orders of tick t execute at frame t + latency
+count      varint  entries, with consecutive sequence numbers
+first_seq  varint  the sequence number of the first entry, at least 1; only if count > 0
+entries    count times:
+             head   byte    bits 0 to 2: kind; bit 3: explicit frame; bits 4 to 7: sender
+             from   varint  the client index of the frame, only if the sender bits are 15; else the sender bits are
+                            the client index, 0 for the server
+             frame  zigzag  only if bit 3: the frame minus the predicted frame, not 0
+             data   by kind:
+                      0 orders, none: nothing
+                      1 orders: orders, at least one
+                      2 sync: sync hash (int32), defeat state (varint)
+                      3 sync, repeated: nothing; the sync hash and defeat state of the previous sync entry with the
+                        same frame in this batch, which must exist
+                      4 disconnect: client index (varint)
+                      5 raw: length (varint) and the OpenRA frame data as it is
 ```
 
-- The server answers every client batch that has ticks, and acknowledges with `ack_tick` the last tick for which
-  the client sent orders. For each newly acknowledged tick `t` the client executes its own orders of `t` at frame
-  `t + latency`, like after an OpenRA `Ack` frame.
+- Kinds 0 and 1 are order entries, kinds 2 and 3 sync entries, kinds 4 and 5 other entries. The predicted frame of an
+  entry is the frame of the previous entry of the same sender and class in this batch plus one; without one, the
+  frame of the previous entry of the same class; without one, the frame of the previous entry; without one, 0.
+  Each client sends one order frame and one sync frame per net frame, so after the first entries of a batch, most
+  frames need no explicit frame.
+- Each batch is read on its own: the predictions start anew in each datagram and stream packet.
+- In a game of 8 clients without orders and desyncs, the 14 entries of a net frame take 19 bytes: 7 order entries of
+  1 byte, the first sync entry with 6 bytes and 6 repeated sync entries of 1 byte. The first net frame of a batch
+  takes a few bytes more for its explicit frames.
+- For each newly acknowledged tick `t` the client executes its own orders of `t` at frame `t + latency`, like after
+  an OpenRA `Ack` frame.
 - The server numbers the entries for each client and repeats in each batch all entries the client has not
   acknowledged. The client accepts only the next entry after the last accepted one.
 - An entry is the frame an OpenRA server would send over TCP. A frame that the compact kinds would not reproduce
   byte for byte travels as raw.
 
+### When the server sends
+
+- The server sends a client a batch when all clients in the game have sent their orders for a further frame. The
+  client can execute a frame only when it has the orders of all clients for it and the acknowledgement of its own
+  tick, and both are complete at that moment, so the client gets one batch per net frame without waiting longer.
+- New entries and acknowledgements wait at most two net frames (80 ms at normal speed) for that, so a client that
+  stops sending delays the frames of the others only by that much.
+- Entries that a batch carried get repeated after 1.25 round trip times, at least 30 ms, until the client
+  acknowledges them. After a lost datagram, the batch of the next net frame repeats its entries in most cases.
+- When a client batch repeats only ticks that the last server batch acknowledged, the client missed that batch, and
+  the server answers at once.
+
 ### Repeats and size
 
-- Both sides repeat their batch when the other side has not answered after 1.25 round trip times, at least 30 ms.
-  The client also sends a batch without ticks when it has accepted entries that it has not acknowledged yet.
-- A batch that does not fit into a datagram goes over the stream in a frame 0 packet with the data
-  `0xC4, batch`. It contains all unacknowledged ticks or entries, which then count as sent; datagrams carry only
-  newer ones.
+- The client repeats its batch when the server has not acknowledged its ticks after 1.25 round trip times, at least
+  30 ms. It also sends a batch without ticks when it has accepted entries that it has not acknowledged yet.
+- A batch that does not fit into a datagram goes as several datagrams of at most the session's datagram size, the
+  oldest ticks or entries first, at most 4 per batch; the rest waits for the next batch. A receiver accepts the
+  datagrams in order like separate batches; after a lost one, it discards the following ones until the repeat.
+- A tick or entry that alone does not fit into a datagram goes over the stream in a frame 0 packet with the data
+  `0xC4, batch`, together with all unacknowledged ticks or entries before it. These then count as sent; the ones after
+  it stay for datagrams.
+- rustora limits the QUIC send queue for datagrams to 8 KiB, room for one batch of 4 datagrams. Beyond that QUIC
+  drops the oldest queued datagrams, whose data newer batches repeat, so a congested path does not delay the newest
+  batch behind old ones.
 
 ### Orders
 

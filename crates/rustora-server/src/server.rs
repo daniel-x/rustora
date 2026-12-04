@@ -49,6 +49,8 @@ const LOCAL_GAME_NAME: &str = "Skirmish Game";
 const DEFAULT_MOTD: &str = "Welcome, have fun and good luck!";
 /// The most events the server handles in a row before it runs its periodic work and sends due datagrams.
 const EVENT_BATCH: usize = 64;
+/// How many net frames the batch of a WebTransport client waits at most for the orders of all clients.
+const COALESCING_FRAMES: u32 = 2;
 pub const WHITE: Color = Color::from_argb(255, 255, 255, 255);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -478,6 +480,9 @@ pub struct Server {
     last_defeat_state: u64,
     message_tracker: HashMap<i32, Vec<u64>>,
     order_buffer: Option<OrderBuffer>,
+    /// How long new frames and acknowledgements for a WebTransport client wait at most for a frame with the orders of
+    /// all clients, see `DatagramState::time_to_flush`.
+    datagram_coalescing: Duration,
     start: Instant,
     next_player_index: i32,
     events_tx: Sender<Event>,
@@ -632,6 +637,7 @@ impl Server {
             last_defeat_state: 0,
             message_tracker: HashMap::default(),
             order_buffer: None,
+            datagram_coalescing: Duration::from_millis(40) * COALESCING_FRAMES,
             start,
             next_player_index: 0,
             events_tx,
@@ -699,28 +705,38 @@ impl Server {
         self.web_transport = None;
     }
 
+    /// The last frame for which all clients have sent their orders. A WebTransport client gets a batch when it grows.
+    fn complete_frame(&self) -> i32 {
+        let frames = self.conns.iter().filter(|c| c.validated).map(|c| c.last_orders_frame);
+        frames.min().unwrap_or(0)
+    }
+
     /// How long the server may wait for events before a WebTransport client needs a datagram, at most a second.
     fn time_to_flush_datagrams(&self) -> Duration {
         let now = Instant::now();
+        let (frame, coalescing) = (self.complete_frame(), self.datagram_coalescing);
         let datagrams = self.conns.iter().filter_map(|c| c.datagrams.as_ref());
         datagrams
-            .flat_map(|d| [d.active.then(|| d.time_to_flush(now)).flatten(), d.time_to_ping(now)])
+            .flat_map(|d| {
+                let flush = d.active.then(|| d.time_to_flush(now, frame, coalescing)).flatten();
+                [flush, d.time_to_ping(now)]
+            })
             .flatten()
             .fold(Duration::from_secs(1), Duration::min)
     }
 
-    /// Sends the due datagrams and pings, and the batches that do not fit into a datagram over the stream.
+    /// Sends the due datagrams and pings, and the frames that do not fit into a datagram over the stream.
     fn flush_datagrams(&mut self) {
         let now = Instant::now();
         let now_ms = run_time(self.start);
-        let latency = self.order_latency;
+        let (latency, frame, coalescing) = (self.order_latency, self.complete_frame(), self.datagram_coalescing);
         for c in &mut self.conns {
             let Some(d) = c.datagrams.as_mut() else {
                 continue;
             };
             d.send_ping(now, now_ms);
             if d.active
-                && let Some(packet) = d.flush(latency, now)
+                && let Some(packet) = d.flush(latency, frame, coalescing, now)
             {
                 c.try_send_data(create_frame(0, 0, &packet));
             }
@@ -741,10 +757,13 @@ impl Server {
             } => {
                 let player = self
                     .conns
-                    .iter()
+                    .iter_mut()
                     .find(|c| c.datagrams.as_ref().is_some_and(|d| d.session == session));
                 if let Some(c) = player {
                     c.record_response(received_ms);
+                    if let Some(d) = c.datagrams.as_mut() {
+                        d.count_received(data.len());
+                    }
                     let player_index = c.player_index;
                     self.receive_datagram(player_index, &data, received_ms);
                 }
@@ -1135,7 +1154,7 @@ impl Server {
         if let Some(d) = self.conn_mut(player_index).and_then(|c| c.datagrams.as_mut()).filter(|d| d.active)
             && let Some((from, number, data)) = split_frame(&frame).filter(|(_, number, _)| *number != 0)
         {
-            d.push(from, number, data);
+            d.push(from, number, data, Instant::now());
             return;
         }
         let sent = self.conn(player_index).is_some_and(|c| c.try_send_data(frame));
@@ -1414,7 +1433,7 @@ impl Server {
             return;
         };
         let marker = (!d.active).then(|| d.marker(latency));
-        let ticks = d.accept(batch);
+        let ticks = d.accept(batch, Instant::now());
         if let Some(marker) = marker
             && let Some(c) = self.conn(player_index)
         {
@@ -1690,8 +1709,15 @@ impl Server {
         let mut conn = self.conns.remove(position);
         let reason = conn.drop_reason.clone().unwrap_or_else(|| "dropped by the server".into());
         let (received, sent) = conn.traffic();
+        let datagrams = conn.datagrams.as_ref().map_or(String::new(), |d| {
+            let t = d.traffic;
+            format!(
+                ", {} datagrams with {} bytes received, {} datagrams with {} bytes sent",
+                t.received, t.received_bytes, t.sent, t.sent_bytes
+            )
+        });
         log::info!(target: "server",
-            "Client {player_index}: Disconnected ({reason}) after {} s, {received} bytes received, {sent} bytes sent.",
+            "Client {player_index}: Disconnected ({reason}) after {} s, {received} bytes received, {sent} bytes sent{datagrams}.",
             conn.connection_timer() / 1000
         );
         self.forensics.forget(player_index);
@@ -1823,6 +1849,7 @@ impl Server {
         if self.is_multiplayer() {
             self.order_latency = speed.order_latency;
         }
+        self.datagram_coalescing = Duration::from_millis(speed.timestep.max(1) as u64) * COALESCING_FRAMES;
         if self.game_save.is_none() && self.lobby.global_settings.game_saves_enabled {
             self.game_save = Some(GameSave::default());
         }

@@ -25,7 +25,7 @@ use rustora_engine::order_manager::{Connection, Incoming};
 use rustora_engine::world::World;
 use rustora_fs::Platform;
 use rustora_game::moddata::ModData;
-use rustora_net::compact::{self, ClientDatagram, EntryReceiver, ServerBatch, ServerDatagram, SyncReport, Tick, TickSender};
+use rustora_net::compact::{self, ClientBatch, ClientDatagram, EntryReceiver, ServerBatch, ServerDatagram, SyncReport, Tick, TickSender};
 use rustora_net::handshake::{HANDSHAKE_PROTOCOL, HandshakeRequest, HandshakeResponse, ORDERS_PROTOCOL};
 use rustora_net::order::{OrderPacket, Packet, RawOrder, hex_dump, order_type};
 use rustora_net::session::{Client, ClientState, Session};
@@ -38,6 +38,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WEB_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(3);
 /// The shortest time after which the client repeats a batch that the server has not answered.
 const MIN_RESEND: Duration = Duration::from_millis(30);
+/// The most datagrams of one batch. Further ticks wait for the next batch.
+const MAX_DATAGRAMS_PER_BATCH: usize = 4;
 /// The longest silence of the server before the client treats the connection as lost. OpenRA and rustora
 /// servers ping every client once a second, so only a dead connection stays silent this long. Without it, a
 /// connection whose end the client never learns of, for example after a network change, would look alive.
@@ -329,7 +331,8 @@ impl NetworkConnection {
         let _ = self.stream.write_all(&out);
     }
 
-    /// Sends the pending ticks and the entry acknowledgement as a datagram, or over the stream when they do not fit.
+    /// Sends the pending ticks and the entry acknowledgement as datagrams, as many as they need. A tick that alone does
+    /// not fit into a datagram goes over the stream, together with the ticks before it.
     fn send_batch(&mut self) {
         let Some(d) = &mut self.datagrams else {
             return;
@@ -337,11 +340,29 @@ impl NetworkConnection {
         let ack = d.entries.ack_seq();
         d.sent_ack = ack;
         d.last_sent = Instant::now();
-        let datagram = d.ticks.batch(ack).encode();
-        if datagram.len() <= d.link.max_size() && d.link.send(datagram) {
-            return;
+        let batch = d.ticks.batch(ack);
+        let max = d.link.max_size();
+        let (mut start, mut sent, mut stream_through) = (0, 0, None);
+        loop {
+            let first = batch.first && start == 0;
+            let (datagram, n) = ClientBatch::encode_limited(ack, first, &batch.ticks[start..], max);
+            if n == 0 && start < batch.ticks.len() {
+                stream_through = Some(batch.ticks[start].frame);
+                start += 1;
+            } else {
+                d.link.send(datagram);
+                sent += 1;
+                start += n;
+            }
+            let done = start == batch.ticks.len() && (sent > 0 || stream_through.is_some());
+            if done || sent == MAX_DATAGRAMS_PER_BATCH {
+                break;
+            }
         }
-        let batch = d.ticks.take_for_stream(ack).encode();
+        let Some(frame) = stream_through else {
+            return;
+        };
+        let batch = d.ticks.take_for_stream_through(frame, ack).encode();
         let mut packet = 0i32.to_le_bytes().to_vec();
         packet.extend(compact::stream_packet(&batch));
         self.send_packet(&packet);
