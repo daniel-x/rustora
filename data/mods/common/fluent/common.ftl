@@ -1141,3 +1141,7 @@ notification-ban-list-addresses-unknown = This server does not report its banned
 notification-idle-warning = You have been idle for a long time. Do something within { $seconds } seconds to stay connected.
 notification-idle-dropped = { $player } was dropped for being idle.
 notification-you-were-dropped-idle = You were disconnected for being idle.
+
+## rustora lost connections
+label-disconnected = Disconnected
+label-connection-to-target-lost = The connection to { $target } was lost.

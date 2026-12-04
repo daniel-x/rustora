@@ -39,10 +39,21 @@ pub fn connect(ui: &mut Ui, target: JoinTarget, password: &str, on_connect: Acti
     ui.open_window("CONNECTING_PANEL", args);
 }
 
-/// Opens the panel that reports a lost connection.
+/// Opens the panel that reports a failed connection attempt.
 pub fn open_connection_failed(ui: &mut Ui, password: &str, on_abort: Action, on_retry: OnRetry) {
     let args = WidgetArgs::default()
         .with_value("password", password.to_string())
+        .with_action("onAbort", on_abort)
+        .with_value("onRetry", on_retry);
+    ui.open_window("CONNECTIONFAILED_PANEL", args);
+}
+
+/// Opens the panel that reports the loss of an established connection, in the lobby. rustora: OpenRA reports it like
+/// a failed connection attempt.
+pub fn open_connection_lost(ui: &mut Ui, password: &str, on_abort: Action, on_retry: OnRetry) {
+    let args = WidgetArgs::default()
+        .with_value("password", password.to_string())
+        .with_value("lost", true)
         .with_action("onAbort", on_abort)
         .with_value("onRetry", on_retry);
     ui.open_window("CONNECTIONFAILED_PANEL", args);
@@ -53,6 +64,7 @@ pub fn open_disconnected(ui: &mut Ui, password: &str) {
     let on_quit: Action = Rc::new(|ui: &mut Ui| ui.requests.push(AppRequest::LeaveGame));
     let args = WidgetArgs::default()
         .with_value("password", password.to_string())
+        .with_value("lost", true)
         .with_value("onQuit", on_quit);
     ui.open_window("CONNECTIONFAILED_PANEL", args);
 }
@@ -153,6 +165,7 @@ pub fn create_connection_failed(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs
     let on_quit = args.value::<Action>("onQuit");
     let on_retry: Option<OnRetry> = args.value("onRetry");
     let password: String = args.value("password").unwrap_or_default();
+    let lost: bool = args.value("lost").unwrap_or(false);
 
     let abort = ui.child(widget, "ABORT_BUTTON");
     let quit = ui.child(widget, "QUIT_BUTTON");
@@ -190,16 +203,24 @@ pub fn create_connection_failed(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs
         let error = match (&n.server_error, &n.error_message) {
             (Some(e), _) => message(ui, e),
             (None, Some(e)) => e.clone(),
+            (None, None) if lost => String::new(),
             (None, None) => message(ui, "label-unknown-error"),
         };
         let title = if n.authentication_failed {
             "label-password-required"
+        } else if lost {
+            "label-disconnected"
         } else {
             "label-connection-failed"
         };
         (n.target.to_string(), error, message(ui, title))
     };
-    let desc_text = message_with(ui, "label-could-not-connect-to-target", &[("target", MessageArg::Text(&target))]);
+    let desc = if lost {
+        "label-connection-to-target-lost"
+    } else {
+        "label-could-not-connect-to-target"
+    };
+    let desc_text = message_with(ui, desc, &[("target", MessageArg::Text(&target))]);
     let desc = ui.child(widget, "CONNECTING_DESC");
     ui.get::<LabelWidget>(desc).get_text = Some(Rc::new(move || desc_text.clone()));
     let connection_error = ui.child(widget, "CONNECTION_ERROR");

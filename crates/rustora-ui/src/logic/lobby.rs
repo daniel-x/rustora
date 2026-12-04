@@ -398,7 +398,7 @@ impl Lobby {
             let on_retry: connection::OnRetry = Rc::new(move |ui, pass| {
                 connection::connect(ui, target.clone(), &pass, connect_action.clone(), exit.clone());
             });
-            connection::open_connection_failed(ui, &password, on_exit.clone(), on_retry);
+            connection::open_connection_lost(ui, &password, on_exit.clone(), on_retry);
         });
     }
 }
