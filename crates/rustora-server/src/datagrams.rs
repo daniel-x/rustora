@@ -5,11 +5,17 @@
 //! batch switches its in-game frames from the reliable stream to datagrams. From then on the server accepts its ticks
 //! in order, answers each batch that carries ticks, and repeats the frames for the client until the client
 //! acknowledges them. Frames that do not fit into a datagram go over the stream in a compact packet.
+//!
+//! A client with the extension [`compact::EXTENSION_PINGS`] gets the pings of `Connection` as datagrams from its
+//! handshake on, in the lobby and in the game, instead of on the stream.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use rustora_net::compact::{self, ClientBatch, EntrySender, Payload, ServerBatch, Tick, TickReceiver};
+use rustora_net::compact::{self, ClientBatch, EntrySender, Payload, ServerBatch, ServerDatagram, Tick, TickReceiver};
 use rustora_net::webtransport::DatagramLink;
+
+use crate::connection::{MAX_PING_SAMPLES, PING_INTERVAL};
 
 /// The shortest time after which the server repeats frames the client has not acknowledged.
 const MIN_RESEND: Duration = Duration::from_millis(30);
@@ -25,6 +31,11 @@ pub struct DatagramState {
     /// A batch must go out: a client batch with ticks wants its answer, or new frames wait.
     due: bool,
     last_sent: Instant,
+    /// The pings go as datagrams.
+    pub pings: bool,
+    next_ping: Instant,
+    /// The last round trip times of the pings in milliseconds, like the reader thread of a stream keeps them.
+    ping_history: VecDeque<i32>,
 }
 
 impl DatagramState {
@@ -37,7 +48,39 @@ impl DatagramState {
             entries: EntrySender::default(),
             due: false,
             last_sent: Instant::now(),
+            pings: false,
+            next_ping: Instant::now(),
+            ping_history: VecDeque::with_capacity(MAX_PING_SAMPLES),
         }
+    }
+
+    /// Starts the ping datagrams, the first one at once.
+    pub fn enable_pings(&mut self, now: Instant) {
+        self.pings = true;
+        self.next_ping = now;
+    }
+
+    /// How long the server may wait before the next ping datagram is due.
+    pub fn time_to_ping(&self, now: Instant) -> Option<Duration> {
+        self.pings.then(|| self.next_ping.saturating_duration_since(now))
+    }
+
+    /// Sends a ping datagram with the server's run time `now_ms` when one is due.
+    pub fn send_ping(&mut self, now: Instant, now_ms: u64) {
+        if self.time_to_ping(now) == Some(Duration::ZERO) {
+            self.next_ping = now + PING_INTERVAL;
+            self.link.send(ServerDatagram::Ping { timestamp: now_ms }.encode());
+        }
+    }
+
+    /// Takes the answer to the ping of `timestamp`, which arrived at `received_ms`; returns the ping history.
+    pub fn receive_pong(&mut self, timestamp: u64, received_ms: u64) -> Vec<i32> {
+        if self.ping_history.len() == MAX_PING_SAMPLES {
+            self.ping_history.pop_front();
+        }
+        self.ping_history
+            .push_back((received_ms as i64).wrapping_sub(timestamp as i64) as i32);
+        self.ping_history.iter().copied().collect()
     }
 
     /// Takes a client batch: its acknowledgement and the ticks that follow the accepted ones. The first batch makes

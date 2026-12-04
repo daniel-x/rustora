@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use rsa::traits::PublicKeyParts;
 use rustora_client::crypto_util;
 use rustora_core::world_types::CPos;
 use rustora_net::binary::Reader;
-use rustora_net::compact::{self, ClientBatch, Payload, ServerBatch, Tick};
+use rustora_net::compact::{self, ClientBatch, ClientDatagram, Payload, ServerBatch, ServerDatagram, Tick};
 use rustora_net::handshake::{HandshakeRequest, HandshakeResponse, ORDERS_PROTOCOL};
 use rustora_net::lobby_setup::{BotSetup, InitialLobby, LobbySetup, SlotSetup};
 use rustora_net::order::{RawOrder, RawTarget, order_type};
@@ -158,6 +159,10 @@ struct TestClient {
     frames: Vec<Frame>,
     /// The handshake request of the server.
     request: Option<HandshakeRequest>,
+    /// `WebTransportExtensions` of the handshake response.
+    web_transport_extensions: Option<String>,
+    /// The pings that came on the stream.
+    stream_pings: usize,
 }
 
 /// Closes the stream, so the server notices at once that the client left.
@@ -219,6 +224,8 @@ impl TestClient {
             messages: Vec::new(),
             frames: Vec::new(),
             request: None,
+            web_transport_extensions: None,
+            stream_pings: 0,
         }
     }
 
@@ -248,6 +255,7 @@ impl TestClient {
                 continue;
             }
             if frame.data.first() == Some(&order_type::PING) {
+                self.stream_pings += 1;
                 continue;
             }
             let mut r = Reader::new(&frame.data);
@@ -275,6 +283,7 @@ impl TestClient {
                 let response = HandshakeResponse {
                     fingerprint: self.identity.as_ref().map(|(f, _)| f.clone()),
                     auth_signature,
+                    web_transport_extensions: self.web_transport_extensions.clone(),
                     mod_id: request.mod_id,
                     version: Some(version.to_string()),
                     orders_protocol: ORDERS_PROTOCOL,
@@ -523,6 +532,46 @@ fn empty_tick(frame: i32) -> Tick {
         orders: Vec::new(),
         syncs: Vec::new(),
     }
+}
+
+/// A WebTransport client with the extension Pings gets the pings as datagrams from its handshake on, already in the
+/// lobby, and the stream carries no more pings. Its answers count for its connection quality: answers with a timestamp
+/// 1000 ms in the past make it poor.
+#[test]
+fn web_transport_pings_go_as_datagrams_in_the_lobby() {
+    let Some(engine) = engine_dir() else { return };
+    let server = start_server(&engine, &[]);
+    let a = join(server.port);
+    let hash = a.request.clone().unwrap().web_transport_certificate_hash.unwrap();
+    let (datagram_sender, datagrams) = channel();
+    let session = webtransport::connect("127.0.0.1", server.port, Some(&hash), READ_PATIENCE, move |d| {
+        let _ = datagram_sender.send(d);
+    })
+    .unwrap();
+    let link = session.datagrams;
+    let pings = Arc::new(AtomicUsize::new(0));
+    let counted = pings.clone();
+    std::thread::spawn(move || {
+        while let Ok(data) = datagrams.recv() {
+            let ServerDatagram::Ping { timestamp } = ServerDatagram::decode(&data).unwrap() else {
+                panic!("only pings in the lobby");
+            };
+            counted.fetch_add(1, Ordering::Relaxed);
+            let pong = ClientDatagram::Pong {
+                timestamp: timestamp.saturating_sub(1000),
+                queue_length: 0,
+            };
+            link.send(pong.encode());
+        }
+    });
+    let mut w = TestClient::from_stream(Box::new(session.stream));
+    w.web_transport_extensions = Some(compact::EXTENSION_PINGS.to_string());
+    assert!(w.pump(VERSION, TestClient::joined));
+    let stream_pings = w.stream_pings;
+    let poor = format!("ConnectionQuality@{}: Poor", w.index);
+    assert!(w.pump(VERSION, |c| c.got(&poor)), "{:?}", w.messages);
+    assert!(pings.load(Ordering::Relaxed) >= 3);
+    assert_eq!(w.stream_pings, stream_pings);
 }
 
 /// A WebTransport client in a game with a TCP client. The TCP handshake offers WebTransport and the session's own

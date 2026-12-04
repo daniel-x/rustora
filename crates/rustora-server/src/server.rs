@@ -367,21 +367,30 @@ fn listen_loop(listener: TcpListener, events: Sender<Event>, accepting: Arc<Atom
 }
 
 /// Hands the sessions and datagrams of the WebTransport endpoint to the server thread as events.
-struct WebTransportEvents(Sender<Event>);
+struct WebTransportEvents {
+    events: Sender<Event>,
+    /// The server's start, for the arrival time of datagrams.
+    start: Instant,
+}
 
 impl SessionHandler for WebTransportEvents {
     fn session(&self, id: u64, session: webtransport::Session) {
-        let _ = self.0.send(Event::WebTransport(id, session));
+        let _ = self.events.send(Event::WebTransport(id, session));
     }
 
     fn datagram(&self, id: u64, data: Vec<u8>) {
-        let _ = self.0.send(Event::Datagram { session: id, data });
+        let received_ms = run_time(self.start);
+        let _ = self.events.send(Event::Datagram {
+            session: id,
+            data,
+            received_ms,
+        });
     }
 }
 
 /// Opens the WebTransport endpoint on the UDP port with the number of the TCP port. A server without it still serves
 /// TCP clients.
-fn start_web_transport(settings: &ServerSettings, events: Sender<Event>) -> Option<ServerEndpoint> {
+fn start_web_transport(settings: &ServerSettings, events: Sender<Event>, start: Instant) -> Option<ServerEndpoint> {
     let certificate = match &settings.web_transport_certificate {
         Some((certificate, key)) => webtransport::Certificate::Files {
             certificate: certificate.clone(),
@@ -389,7 +398,7 @@ fn start_web_transport(settings: &ServerSettings, events: Sender<Event>) -> Opti
         },
         None => webtransport::Certificate::SelfSigned,
     };
-    match ServerEndpoint::start(settings.listen_port, certificate, Arc::new(WebTransportEvents(events))) {
+    match ServerEndpoint::start(settings.listen_port, certificate, Arc::new(WebTransportEvents { events, start })) {
         Ok(endpoint) => {
             log::info!(target: "server", "WebTransport on UDP port {}", settings.listen_port);
             Some(endpoint)
@@ -582,8 +591,9 @@ impl Server {
         };
         map.load_map_settings(&mut lobby);
         let master_server = MasterServerPinger::start(&mut random, is_multiplayer);
+        let start = Instant::now();
         let web_transport = (is_multiplayer && settings.enable_web_transport)
-            .then(|| start_web_transport(&settings, events_tx.clone()))
+            .then(|| start_web_transport(&settings, events_tx.clone(), start))
             .flatten();
         let port_forward = if settings.discover_nat_devices && is_multiplayer {
             PortForward::try_forward(settings.listen_port, settings.nat_port_mapping_lifetime, web_transport.is_some())
@@ -622,7 +632,7 @@ impl Server {
             last_defeat_state: 0,
             message_tracker: HashMap::default(),
             order_buffer: None,
-            start: Instant::now(),
+            start,
             next_player_index: 0,
             events_tx,
             events_rx,
@@ -692,21 +702,26 @@ impl Server {
     /// How long the server may wait for events before a WebTransport client needs a datagram, at most a second.
     fn time_to_flush_datagrams(&self) -> Duration {
         let now = Instant::now();
-        self.conns
-            .iter()
-            .filter_map(|c| c.datagrams.as_ref().filter(|d| d.active)?.time_to_flush(now))
+        let datagrams = self.conns.iter().filter_map(|c| c.datagrams.as_ref());
+        datagrams
+            .flat_map(|d| [d.active.then(|| d.time_to_flush(now)).flatten(), d.time_to_ping(now)])
+            .flatten()
             .fold(Duration::from_secs(1), Duration::min)
     }
 
-    /// Sends the due datagrams, and the batches that do not fit into one over the stream.
+    /// Sends the due datagrams and pings, and the batches that do not fit into a datagram over the stream.
     fn flush_datagrams(&mut self) {
         let now = Instant::now();
+        let now_ms = run_time(self.start);
         let latency = self.order_latency;
         for c in &mut self.conns {
-            let Some(d) = c.datagrams.as_mut().filter(|d| d.active) else {
+            let Some(d) = c.datagrams.as_mut() else {
                 continue;
             };
-            if let Some(packet) = d.flush(latency, now) {
+            d.send_ping(now, now_ms);
+            if d.active
+                && let Some(packet) = d.flush(latency, now)
+            {
                 c.try_send_data(create_frame(0, 0, &packet));
             }
         }
@@ -719,13 +734,17 @@ impl Server {
                 let datagrams = DatagramState::new(session, s.datagrams);
                 self.accept_connection(Box::new(s.stream), ClientOrigin::Network(s.remote), Some(datagrams));
             }
-            Event::Datagram { session, data } => {
+            Event::Datagram {
+                session,
+                data,
+                received_ms,
+            } => {
                 let player = self
                     .conns
                     .iter()
                     .find(|c| c.datagrams.as_ref().is_some_and(|d| d.session == session));
                 if let Some(player_index) = player.map(|c| c.player_index) {
-                    self.receive_batch(player_index, &data);
+                    self.receive_datagram(player_index, &data, received_ms);
                 }
             }
             Event::Packet {
@@ -738,7 +757,14 @@ impl Server {
                 self.max_packet_delay = self.max_packet_delay.max(delay);
                 self.receive_orders(player_index, frame, &data, true);
             }
-            Event::Ping { player_index, history, .. } => self.receive_ping(player_index, &history),
+            Event::Ping { player_index, history, .. } => {
+                let datagram_pings = self
+                    .conn(player_index)
+                    .is_some_and(|c| c.datagrams.as_ref().is_some_and(|d| d.pings));
+                if !datagram_pings {
+                    self.receive_ping(player_index, &history);
+                }
+            }
             Event::Disconnect { player_index, reason } => {
                 if let Some(c) = self.conn_mut(player_index) {
                     c.drop_reason.get_or_insert(reason);
@@ -893,6 +919,13 @@ impl Server {
                 return self.drop_client(player_index);
             }
         };
+        if handshake.has_web_transport_extension(rustora_net::compact::EXTENSION_PINGS)
+            && let Some(c) = self.conn_mut(player_index)
+            && let Some(d) = c.datagrams.as_mut()
+        {
+            d.enable_pings(Instant::now());
+            c.stop_stream_pings();
+        }
         let password = handshake.password.as_deref().unwrap_or("");
         if !self.settings.password.is_empty() && password != self.settings.password {
             let message = if password.is_empty() {
@@ -1343,14 +1376,37 @@ impl Server {
         }
     }
 
+    /// Handles a datagram of a WebTransport client: a batch, or the answer to a ping datagram, which counts like the
+    /// answer to a ping on the stream.
+    fn receive_datagram(&mut self, player_index: i32, data: &[u8], received_ms: u64) {
+        let pong = match rustora_net::compact::ClientDatagram::decode(data) {
+            Ok(rustora_net::compact::ClientDatagram::Pong { timestamp, .. }) => timestamp,
+            Ok(rustora_net::compact::ClientDatagram::Batch(batch)) => return self.accept_batch(player_index, batch, data),
+            Err(e) => return self.drop_malformed(player_index, &format!("a malformed datagram ({e})"), 0, data),
+        };
+        let history = self
+            .conn_mut(player_index)
+            .and_then(|c| c.datagrams.as_mut())
+            .filter(|d| d.pings)
+            .map(|d| d.receive_pong(pong, received_ms));
+        match history {
+            Some(history) => self.receive_ping(player_index, &history),
+            None => self.drop_malformed(player_index, "a pong without ping datagrams", 0, data),
+        }
+    }
+
     /// Handles a compact batch of a WebTransport client, from a datagram or the stream: the ticks it has not sent
     /// before become order and sync frames like those of a TCP client. The first batch switches the client's in-game
     /// frames to datagrams; a marker on the stream tells the client which frames went over the stream before.
     fn receive_batch(&mut self, player_index: i32, data: &[u8]) {
-        let batch = match rustora_net::compact::ClientBatch::decode(data) {
-            Ok(b) => b,
-            Err(e) => return self.drop_malformed(player_index, &format!("a malformed batch ({e})"), 0, data),
-        };
+        match rustora_net::compact::ClientBatch::decode(data) {
+            Ok(batch) => self.accept_batch(player_index, batch, data),
+            Err(e) => self.drop_malformed(player_index, &format!("a malformed batch ({e})"), 0, data),
+        }
+    }
+
+    /// [`Server::receive_batch`] of a decoded batch; `data` is its encoding, for the log of malformed packets.
+    fn accept_batch(&mut self, player_index: i32, batch: rustora_net::compact::ClientBatch, data: &[u8]) {
         if !self.is_validated(player_index) {
             return self.drop_malformed(player_index, "a batch before the handshake", 0, data);
         }

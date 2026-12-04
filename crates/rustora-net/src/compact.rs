@@ -22,6 +22,11 @@ pub const PROTOCOL_VERSION: i32 = 1;
 
 const CLIENT_BATCH: u8 = 1;
 const SERVER_BATCH: u8 = 2;
+const PING: u8 = 3;
+const PONG: u8 = 4;
+
+/// The extension of a client that answers ping datagrams, in `WebTransportExtensions` of its `HandshakeResponse`.
+pub const EXTENSION_PINGS: &str = "Pings";
 
 /// The batch flag of a client batch whose first tick is the first tick the client sends at all.
 const FIRST_TICK: u64 = 1;
@@ -613,6 +618,94 @@ impl ServerBatch {
     }
 }
 
+/// A datagram that the server sends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerDatagram {
+    Batch(ServerBatch),
+    /// The server's clock in milliseconds, which the client sends back in a [`ClientDatagram::Pong`].
+    Ping {
+        timestamp: u64,
+    },
+}
+
+/// A datagram that the client sends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClientDatagram {
+    Batch(ClientBatch),
+    /// The answer to a [`ServerDatagram::Ping`] with its timestamp and the order queue length of OpenRA's ping
+    /// response.
+    Pong {
+        timestamp: u64,
+        queue_length: u8,
+    },
+}
+
+/// Reads the varints of a ping or pong after its kind.
+fn read_ping_fields<const N: usize>(data: &[u8], kind: u8) -> Result<[u64; N], NetError> {
+    let mut r = Reader::new(data);
+    if r.u8()? != kind {
+        return Err(invalid("unexpected datagram kind"));
+    }
+    let mut fields = [0; N];
+    for f in &mut fields {
+        *f = r.uvar()?;
+    }
+    if r.remaining() != 0 {
+        return Err(invalid("data after the datagram"));
+    }
+    Ok(fields)
+}
+
+impl ServerDatagram {
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            ServerDatagram::Batch(batch) => batch.encode(),
+            ServerDatagram::Ping { timestamp } => {
+                let mut w = Writer::default();
+                w.u8(PING);
+                w.uvar(*timestamp);
+                w.data
+            }
+        }
+    }
+
+    pub fn decode(data: &[u8]) -> Result<ServerDatagram, NetError> {
+        match data.first() {
+            Some(&PING) => {
+                let [timestamp] = read_ping_fields(data, PING)?;
+                Ok(ServerDatagram::Ping { timestamp })
+            }
+            _ => ServerBatch::decode(data).map(ServerDatagram::Batch),
+        }
+    }
+}
+
+impl ClientDatagram {
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            ClientDatagram::Batch(batch) => batch.encode(),
+            ClientDatagram::Pong { timestamp, queue_length } => {
+                let mut w = Writer::default();
+                w.u8(PONG);
+                w.uvar(*timestamp);
+                w.uvar(u64::from(*queue_length));
+                w.data
+            }
+        }
+    }
+
+    pub fn decode(data: &[u8]) -> Result<ClientDatagram, NetError> {
+        match data.first() {
+            Some(&PONG) => {
+                let [timestamp, queue_length] = read_ping_fields(data, PONG)?;
+                let queue_length = u8::try_from(queue_length).map_err(|_| invalid("queue length out of range"))?;
+                Ok(ClientDatagram::Pong { timestamp, queue_length })
+            }
+            _ => ClientBatch::decode(data).map(ClientDatagram::Batch),
+        }
+    }
+}
+
 /// The frame data of the frame 0 packet that carries an encoded batch on the reliable stream.
 pub fn stream_packet(batch: &[u8]) -> Vec<u8> {
     let mut data = Vec::with_capacity(batch.len() + 1);
@@ -999,6 +1092,30 @@ mod tests {
         assert!(ServerBatch::decode(&trailing).is_err());
         assert!(ClientBatch::decode(&encoded).is_err());
         assert!(ClientBatch::decode(&[CLIENT_BATCH, 0, 0, 2, 0xff, 0xff, 0xff, 0xff, 0x0f]).is_err());
+    }
+
+    #[test]
+    fn pings_and_pongs_round_trip() {
+        let ping = ServerDatagram::Ping { timestamp: 123_456 };
+        assert_eq!(ping.encode(), [PING, 0xC0, 0xC4, 0x07]);
+        assert_eq!(ServerDatagram::decode(&ping.encode()).unwrap(), ping);
+        let pong = ClientDatagram::Pong {
+            timestamp: 123_456,
+            queue_length: 3,
+        };
+        assert_eq!(ClientDatagram::decode(&pong.encode()).unwrap(), pong);
+        assert!(ClientDatagram::decode(&[PONG, 1, 0x80, 0x02]).is_err());
+        assert!(ClientDatagram::decode(&[PONG, 1]).is_err());
+        assert!(ClientDatagram::decode(&[PONG, 1, 0, 0]).is_err());
+        assert!(ServerDatagram::decode(&[PING]).is_err());
+        assert!(ClientDatagram::decode(&ping.encode()).is_err());
+        assert!(ServerDatagram::decode(&pong.encode()).is_err());
+        let batch = ClientBatch {
+            ack_seq: 2,
+            first: true,
+            ticks: vec![tick(5)],
+        };
+        assert_eq!(ClientDatagram::decode(&batch.encode()).unwrap(), ClientDatagram::Batch(batch));
     }
 
     fn tick(frame: i32) -> Tick {

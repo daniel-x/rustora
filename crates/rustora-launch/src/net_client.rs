@@ -25,7 +25,7 @@ use rustora_engine::order_manager::{Connection, Incoming};
 use rustora_engine::world::World;
 use rustora_fs::Platform;
 use rustora_game::moddata::ModData;
-use rustora_net::compact::{self, EntryReceiver, ServerBatch, SyncReport, Tick, TickSender};
+use rustora_net::compact::{self, ClientDatagram, EntryReceiver, ServerBatch, ServerDatagram, SyncReport, Tick, TickSender};
 use rustora_net::handshake::{HANDSHAKE_PROTOCOL, HandshakeRequest, HandshakeResponse, ORDERS_PROTOCOL};
 use rustora_net::order::{OrderPacket, Packet, RawOrder, hex_dump, order_type};
 use rustora_net::session::{Client, ClientState, Session};
@@ -175,6 +175,11 @@ impl Drop for NetworkConnection {
 
 impl NetworkConnection {
     /// Connects to `address` and reads the handshake version and the client index.
+    /// Whether the connection is a WebTransport session.
+    pub fn is_web_transport(&self) -> bool {
+        self.datagrams.is_some()
+    }
+
     pub fn connect(address: &str) -> Result<NetworkConnection, String> {
         NetworkConnection::connect_with_timeout(address, RECEIVE_TIMEOUT)
     }
@@ -354,8 +359,9 @@ impl NetworkConnection {
         };
         let received: Vec<Vec<u8>> = d.received.try_iter().collect();
         for data in received {
-            match ServerBatch::decode(&data) {
-                Ok(batch) => self.apply_batch(batch, false),
+            match ServerDatagram::decode(&data) {
+                Ok(ServerDatagram::Batch(batch)) => self.apply_batch(batch, false),
+                Ok(ServerDatagram::Ping { timestamp }) => self.send_ping_datagram_response(timestamp),
                 Err(e) => self.log_malformed(&e.to_string(), 0, &data),
             }
         }
@@ -388,6 +394,20 @@ impl NetworkConnection {
             let mut data = e.frame.to_le_bytes().to_vec();
             data.extend(e.payload.frame_data());
             self.injected.push_back((e.from, data));
+        }
+    }
+
+    /// The answer to a ping datagram, which goes out on the main thread like the answer to a ping on the stream, so
+    /// that slow world ticks show in the latency.
+    fn send_ping_datagram_response(&mut self, timestamp: u64) {
+        if let Some(d) = &self.datagrams {
+            d.link.send(
+                ClientDatagram::Pong {
+                    timestamp,
+                    queue_length: 0,
+                }
+                .encode(),
+            );
         }
     }
 
@@ -643,8 +663,9 @@ impl LobbyScript<'_> {
     }
 }
 
-/// `UnitOrders.ProcessOrder` for `HandshakeRequest`.
-pub fn handshake_response(md: &ModData, request: &str, options: &JoinOptions) -> Result<RawOrder, String> {
+/// `UnitOrders.ProcessOrder` for `HandshakeRequest`. On a WebTransport session, the response lists the extensions
+/// of the compact protocol that the client supports.
+pub fn handshake_response(md: &ModData, request: &str, options: &JoinOptions, web_transport: bool) -> Result<RawOrder, String> {
     let request = HandshakeRequest::deserialize(request, "HandshakeRequest").map_err(|e| e.to_string())?;
     let color = options.color;
     let profile = options.local_profile.as_deref();
@@ -660,6 +681,7 @@ pub fn handshake_response(md: &ModData, request: &str, options: &JoinOptions) ->
         orders_protocol: ORDERS_PROTOCOL,
         fingerprint,
         auth_signature,
+        web_transport_extensions: web_transport.then(|| compact::EXTENSION_PINGS.to_string()),
         client: Client {
             name: Some(options.name.clone()),
             preferred_color: color,
@@ -694,7 +716,10 @@ fn process_lobby_order(
     let text = order.target_string.as_deref().unwrap_or("");
     let parse = |t: &str| Session::deserialize(t, &order.order_string).map_err(|e| e.to_string());
     match order.order_string.as_str() {
-        "HandshakeRequest" => connection.send_immediate(vec![handshake_response(md, text, options)?]),
+        "HandshakeRequest" => {
+            let response = handshake_response(md, text, options, connection.is_web_transport())?;
+            connection.send_immediate(vec![response]);
+        }
         "ServerError" | "AuthenticationError" => return Err(format!("{}: {text}", order.order_string)),
         "SyncInfo" => *lobby = parse(text)?,
         "SyncLobbyClients" => lobby.clients = parse(text)?.clients,

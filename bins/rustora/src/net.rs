@@ -723,7 +723,8 @@ fn process_order(
                     ..Default::default()
                 };
                 let text = order.target_string.as_deref().unwrap_or("");
-                connection.send_immediate(vec![handshake_response(mod_data, text, &options)?]);
+                let response = handshake_response(mod_data, text, &options, connection.is_web_transport())?;
+                connection.send_immediate(vec![response]);
                 return Ok(false);
             }
             "StartGame" => return Ok(true),

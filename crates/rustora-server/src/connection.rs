@@ -9,7 +9,7 @@
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -18,8 +18,8 @@ use rustora_net::stream::ByteStream;
 
 /// The largest order packet accepted from a multiplayer client.
 pub const MAX_ORDER_LENGTH: i32 = 131072;
-const MAX_PING_SAMPLES: usize = 15;
-const PING_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const MAX_PING_SAMPLES: usize = 15;
+pub(crate) const PING_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Where a client connects from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,8 +55,8 @@ pub enum Event {
     Connect(Box<dyn ByteStream>, ClientOrigin),
     /// A new WebTransport session and its number.
     WebTransport(u64, rustora_net::webtransport::Session),
-    /// A datagram of the WebTransport session with this number.
-    Datagram { session: u64, data: Vec<u8> },
+    /// A datagram of the WebTransport session with this number, and when it arrived in [`run_time`] milliseconds.
+    Datagram { session: u64, data: Vec<u8>, received_ms: u64 },
     Packet {
         player_index: i32,
         frame: i32,
@@ -108,6 +108,8 @@ pub struct Connection {
     pub datagrams: Option<crate::datagrams::DatagramState>,
     connected_at: Instant,
     send: Option<Sender<Vec<u8>>>,
+    /// The writer thread pings on the stream; false once the pings go as datagrams.
+    stream_pings: Arc<AtomicBool>,
     last_received: Arc<AtomicU64>,
     bytes_received: Arc<AtomicU64>,
     bytes_sent: Arc<AtomicU64>,
@@ -157,9 +159,11 @@ impl Connection {
             let _ = events.send(Event::Disconnect { player_index, reason });
         })?;
         let sent = bytes_sent.clone();
+        let stream_pings = Arc::new(AtomicBool::new(true));
+        let pings = stream_pings.clone();
         std::thread::Builder::new()
             .name(format!("Client write ({origin})"))
-            .spawn(move || write_loop(writer_socket, &queue, start, &sent))?;
+            .spawn(move || write_loop(writer_socket, &queue, start, &sent, &pings))?;
         Ok(Connection {
             player_index,
             auth_token,
@@ -174,6 +178,7 @@ impl Connection {
             datagrams: None,
             connected_at: Instant::now(),
             send: Some(send),
+            stream_pings,
             last_received,
             bytes_received,
             bytes_sent,
@@ -183,6 +188,11 @@ impl Connection {
     /// The bytes received from and sent to the client so far.
     pub fn traffic(&self) -> (u64, u64) {
         (self.bytes_received.load(Ordering::Relaxed), self.bytes_sent.load(Ordering::Relaxed))
+    }
+
+    /// Ends the pings on the stream, for a client that gets them as datagrams.
+    pub fn stop_stream_pings(&self) {
+        self.stream_pings.store(false, Ordering::Relaxed);
     }
 
     /// Queues `data` for sending; false once the connection is closed.
@@ -206,15 +216,18 @@ impl Connection {
     }
 }
 
-/// Sends queued data and pings until the queue is closed or a write fails, then closes the socket,
-/// which also ends the read loop.
-fn write_loop(mut socket: Box<dyn ByteStream>, queue: &Receiver<Vec<u8>>, start: Instant, sent: &AtomicU64) {
+/// Sends queued data, and pings while `pings` is set, until the queue is closed or a write fails, then closes the
+/// socket, which also ends the read loop.
+fn write_loop(mut socket: Box<dyn ByteStream>, queue: &Receiver<Vec<u8>>, start: Instant, sent: &AtomicU64, pings: &AtomicBool) {
     let mut next_ping = Instant::now() + PING_INTERVAL;
     loop {
         let data = match queue.recv_timeout(next_ping.saturating_duration_since(Instant::now())) {
             Ok(data) => data,
             Err(RecvTimeoutError::Timeout) => {
                 next_ping = Instant::now() + PING_INTERVAL;
+                if !pings.load(Ordering::Relaxed) {
+                    continue;
+                }
                 ping_frame(run_time(start))
             }
             Err(RecvTimeoutError::Disconnected) => break,
