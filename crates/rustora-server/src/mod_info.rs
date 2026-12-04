@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use rustora_core::hash::IndexMap;
 use rustora_fs::{Package, Platform};
-use rustora_game::lobby_rules::ModLobbyRules;
 pub use rustora_game::lobby_rules::{GameSpeed, MAP_STATUS_UNSAFE_CUSTOM_RULES, MapInfo};
+use rustora_game::lobby_rules::{MAP_STATUS_INCOMPATIBLE, ModLobbyRules, custom_rules_error};
 use rustora_game::map::MapPackage;
 use rustora_game::map_folders::map_folders;
 use rustora_game::moddata::ModData;
@@ -159,7 +159,8 @@ impl ServerMod {
         self.maps.contains_key(uid)
     }
 
-    /// The rules of the map `uid`, loaded on first use.
+    /// The rules of the map `uid`, loaded on first use, with the status of `MapStatusCache`: incompatible when the
+    /// custom rules of the map fail to load.
     pub fn map_info(&mut self, uid: &str) -> Result<Rc<MapInfo>, String> {
         if let Some(i) = self.infos.get(uid) {
             return Ok(i.clone());
@@ -170,8 +171,59 @@ impl ServerMod {
         let (package, map) = self.maps[uid]
             .open(&self.data)
             .ok_or_else(|| format!("cannot read the package of map {uid}"))?;
-        let info = Rc::new(self.rules.map_info(&self.data, &package, &map)?);
+        let mut info = self.rules.map_info(&self.data, &package, &map)?;
+        if let Some(e) = custom_rules_error(&self.data, &package, &map) {
+            log::info!(target: "server", "Failed to load rules for `{}` with error: {e}", info.title);
+            info.status = MAP_STATUS_INCOMPATIBLE;
+        }
+        let info = Rc::new(info);
         self.infos.insert(uid.to_string(), info.clone());
         Ok(info)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// Writes a copy of the map `allies-01` with `extra_rules` appended to its rules into the user map folder.
+    fn broken_copy(engine: &Path, support: &Path, name: &str, extra_rules: &str) {
+        let folder = support.join("maps/ra/release-20250330").join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        for entry in std::fs::read_dir(engine.join("mods/ra/maps/allies-01")).unwrap() {
+            let path = entry.unwrap().path();
+            std::fs::copy(&path, folder.join(path.file_name().unwrap())).unwrap();
+        }
+        let rules = std::fs::read_to_string(folder.join("rules.yaml")).unwrap();
+        std::fs::write(folder.join("rules.yaml"), rules + extra_rules).unwrap();
+    }
+
+    #[test]
+    fn maps_whose_rules_fail_are_incompatible_like_in_openra() {
+        let engine = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        if !engine.join("mods/ra/mod.yaml").exists() {
+            return;
+        }
+        let support = std::env::temp_dir().join(format!("rustora-broken-map-test-{}", std::process::id()));
+        broken_copy(&engine, &support, "broken-actor", "\nE1:\n\tSelectable:\n\t\t-NoSuchField:\n");
+        broken_copy(&engine, &support, "broken-world", "\nWorld:\n\t-NoSuchTrait:\n");
+        let mut game_mod = ServerMod::load(&engine, support.to_str().unwrap(), "ra", &[]).unwrap();
+        let mut info = |name: &str| {
+            let uid = game_mod.resolve_map(name).unwrap();
+            game_mod.map_info(&uid).unwrap()
+        };
+
+        let good = info("allies-01");
+        assert_eq!(good.status & MAP_STATUS_INCOMPATIBLE, 0);
+        assert!(good.mission.is_some());
+        let broken_actor = info("broken-actor");
+        assert_eq!(broken_actor.status, MAP_STATUS_INCOMPATIBLE);
+        assert!(broken_actor.mission.is_some(), "the world actor comes from the map");
+        let broken_world = info("broken-world");
+        assert_eq!(broken_world.status, MAP_STATUS_INCOMPATIBLE);
+        assert!(broken_world.mission.is_none(), "the world actor comes from the mod");
+        assert!(!broken_world.options.is_empty());
+        std::fs::remove_dir_all(&support).unwrap();
     }
 }

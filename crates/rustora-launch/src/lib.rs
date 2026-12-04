@@ -17,8 +17,9 @@ use rustora_engine::rules::{Ruleset, TraitRegistry};
 use rustora_engine::sequence::ReadFile;
 use rustora_engine::sound::AudioRules;
 use rustora_engine::terrain::TerrainInfo;
+use rustora_engine::weapon::WeaponRegistry;
 use rustora_engine::world::{World, WorldType};
-use rustora_fs::{Folder, MapFs, Package, Platform, ZipPackage};
+use rustora_fs::{Folder, MapFs, Package, Platform, ReadFs, ZipPackage};
 use rustora_game::map::MapPackage;
 use rustora_game::moddata::ModData;
 
@@ -236,24 +237,19 @@ fn build_world(
         package: pkg.as_ref(),
         fs: &md.file_system,
     };
-    let rules_yaml = ModData::load_yaml(&fs, &md.manifest.rules, map_package.section("Rules")).expect("rules");
-    progress();
     let mut registry = TraitRegistry::default();
     rustora_mods_common::register(&mut registry);
     rustora_scripting::register(&mut registry);
-    let weapons_yaml = ModData::load_yaml(&fs, &md.manifest.weapons, map_package.section("Weapons")).expect("weapons");
-    let mut weapon_registry = rustora_engine::weapon::WeaponRegistry::default();
+    let mut weapon_registry = WeaponRegistry::default();
     rustora_mods_common::weapons::register_weapon_parts(&mut weapon_registry);
-    let audio = Rc::new(AudioRules::load(
-        &ModData::load_yaml(&fs, &md.manifest.voices, map_package.section("Voices")).expect("voices"),
-        &ModData::load_yaml(&fs, &md.manifest.notifications, map_package.section("Notifications")).expect("notifications"),
-        &ModData::load_yaml(&fs, &md.manifest.music, map_package.section("Music")).expect("music"),
-    ));
-    let rules = Rc::new(
-        Ruleset::load(&registry, &weapon_registry, &rules_yaml, &weapons_yaml)
-            .expect("ruleset")
-            .with_audio(audio),
-    );
+    progress();
+    let rules = load_ruleset(&fs, &md, Some(&map_package), &registry, &weapon_registry).unwrap_or_else(|e| {
+        let title = map_package.section("Title").map_or("", |t| t.value_str());
+        log::info!(target: "debug", "Failed to load rules for {title} with error");
+        log::info!(target: "debug", "{e}");
+        load_ruleset(&md.file_system, &md, None, &registry, &weapon_registry).expect("default rules")
+    });
+    let rules = Rc::new(rules);
     progress();
     let map_package_sequences = map_package.section("Sequences").cloned();
     let tileset = map_package
@@ -285,6 +281,27 @@ fn build_world(
     world.load_complete();
     progress();
     (world, md, read_file)
+}
+
+/// Port of `Ruleset.Load` with the custom rules of `map`, read from `fs`. Without a map it loads the rules of the mod,
+/// which `Map.PostInit` falls back to with `Ruleset.LoadDefaultsForTileSet` when the custom rules fail.
+fn load_ruleset(
+    fs: &dyn ReadFs,
+    md: &ModData,
+    map: Option<&MapPackage>,
+    registry: &TraitRegistry,
+    weapon_registry: &WeaponRegistry,
+) -> Result<Ruleset, String> {
+    let load =
+        |files: &[String], section: &str| ModData::load_yaml(fs, files, map.and_then(|m| m.section(section))).map_err(|e| e.to_string());
+    let m = &md.manifest;
+    let audio = AudioRules::load(
+        &load(&m.voices, "Voices")?,
+        &load(&m.notifications, "Notifications")?,
+        &load(&m.music, "Music")?,
+    );
+    let ruleset = Ruleset::load(registry, weapon_registry, &load(&m.rules, "Rules")?, &load(&m.weapons, "Weapons")?)?;
+    Ok(ruleset.with_audio(Rc::new(audio)))
 }
 
 /// Outcome of one [`ReplayDriver::step`].

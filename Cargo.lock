@@ -2969,6 +2969,7 @@ name = "rustora-game"
 version = "0.1.16"
 dependencies = [
  "indexmap",
+ "log",
  "rustora-core",
  "rustora-derive",
  "rustora-fs",

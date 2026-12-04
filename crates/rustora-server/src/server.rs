@@ -506,33 +506,6 @@ pub struct Server {
 /// parse it the same way and would treat a malformed packet as an error. Client 0 shares its index with the server,
 /// so the check also keeps it from sending server packets like an `Ack`. A rustora addition: OpenRA forwards the data
 /// unchecked.
-/// The map a server starts with: the map `wanted` if the map pool has it, else a random map of the pool or, without
-/// a pool, of the lobby maps. The random choice skips maps whose rules fail to load, a rustora addition: an OpenRA
-/// server loads only the world and player rules of a map for the lobby and falls back to the mod's rules on errors.
-fn initial_map(
-    game_mod: &mut ServerMod,
-    wanted: Option<&str>,
-    map_pool: Option<&IndexSet<String>>,
-    random: &mut MersenneTwister,
-) -> Result<Rc<MapInfo>, String> {
-    if let Some(uid) = wanted
-        .and_then(|m| game_mod.resolve_map(m))
-        .filter(|uid| map_pool.is_none_or(|p| p.contains(uid)))
-    {
-        return game_mod.map_info(&uid);
-    }
-    let mut candidates = map_pool.cloned().unwrap_or_else(|| game_mod.lobby_maps().into_iter().collect());
-    while !candidates.is_empty() {
-        let index = random.next_max(candidates.len() as i32) as usize;
-        let uid = candidates.swap_remove_index(index).unwrap_or_default();
-        match game_mod.map_info(&uid) {
-            Ok(map) => return Ok(map),
-            Err(e) => log::info!(target: "server", "Failed to load map {uid}: {e}"),
-        }
-    }
-    Err("Unable to resolve a valid initial map".to_string())
-}
-
 fn is_forwardable(from: i32, frame: i32, data: &[u8]) -> bool {
     let mut packet = frame.to_le_bytes().to_vec();
     packet.extend_from_slice(data);
@@ -581,9 +554,20 @@ impl Server {
             (true, true) => Some(game_mod.lobby_maps().into_iter().collect()),
             (true, false) => Some(settings.map_pool.iter().filter(|m| game_mod.map_exists(m)).cloned().collect()),
         };
-        let map = initial_map(&mut game_mod, settings.map.as_deref(), map_pool.as_ref(), &mut random)?;
-        let uid = map.uid.clone();
+        let known = settings
+            .map
+            .as_deref()
+            .and_then(|m| game_mod.resolve_map(m))
+            .filter(|uid| map_pool.as_ref().is_none_or(|p| p.contains(uid)));
+        let uid = known
+            .or_else(|| {
+                let candidates = map_pool.clone().unwrap_or_else(|| game_mod.lobby_maps().into_iter().collect());
+                let n = candidates.len() as i32;
+                candidates.get_index(random.next_max(n) as usize).cloned()
+            })
+            .ok_or("Unable to resolve a valid initial map")?;
         settings.map = Some(uid.clone());
+        let map = game_mod.map_info(&uid)?;
 
         let mut lobby = Session {
             global_settings: Global {
@@ -1996,41 +1980,6 @@ mod tests {
         assert!(!is_forwardable(3, 5, &order[..order.len() - 1]));
         assert!(!is_forwardable(0, 5, &[order_type::ACK, 1]));
         assert!(is_forwardable(0, 5, &order));
-    }
-
-    #[test]
-    fn the_random_initial_map_skips_maps_with_broken_rules() {
-        let engine = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        if !engine.join("mods/ra/mod.yaml").exists() {
-            return;
-        }
-        let support = std::env::temp_dir().join(format!("rustora-broken-map-test-{}", std::process::id()));
-        let broken = support.join("maps/ra/release-20250330/broken");
-        std::fs::create_dir_all(&broken).unwrap();
-        for entry in std::fs::read_dir(engine.join("mods/ra/maps/allies-01")).unwrap() {
-            let path = entry.unwrap().path();
-            std::fs::copy(&path, broken.join(path.file_name().unwrap())).unwrap();
-        }
-        let rules = std::fs::read_to_string(broken.join("rules.yaml")).unwrap();
-        std::fs::write(broken.join("rules.yaml"), rules + "\nE1:\n\tSelectable:\n\t\t-NoSuchField:\n").unwrap();
-
-        let mut game_mod = ServerMod::load(&engine, support.to_str().unwrap(), "ra", &[]).unwrap();
-        let broken_uid = game_mod.resolve_map("broken").unwrap();
-        let good_uid = game_mod.resolve_map("allies-01").unwrap();
-        assert!(game_mod.map_info(&broken_uid).is_err());
-        let pool: IndexSet<String> = [broken_uid.clone(), good_uid.clone()].into_iter().collect();
-        for seed in 0..8 {
-            let map = initial_map(&mut game_mod, None, Some(&pool), &mut MersenneTwister::new(seed)).unwrap();
-            assert_eq!(map.uid, good_uid);
-        }
-        let only_broken: IndexSet<String> = [broken_uid].into_iter().collect();
-        let mut random = MersenneTwister::new(0);
-        let error = |r: Result<Rc<MapInfo>, String>| r.err().unwrap_or_default();
-        let none_left = error(initial_map(&mut game_mod, None, Some(&only_broken), &mut random));
-        assert_eq!(none_left, "Unable to resolve a valid initial map");
-        let wanted = error(initial_map(&mut game_mod, Some("broken"), Some(&pool), &mut random));
-        assert!(wanted.contains("NoSuchField"), "{wanted}");
-        std::fs::remove_dir_all(&support).unwrap();
     }
 
     #[test]

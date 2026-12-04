@@ -387,15 +387,14 @@ impl ModLobbyRules {
     }
 
     fn build_map_info(&self, data: &ModData, map: &MapPackage, fs: &MapFs, messages: &Messages) -> Result<MapInfo, String> {
-        let rules = ModData::load_yaml(fs, &data.manifest.rules, map.section("Rules")).map_err(|e| e.to_string())?;
-        let actor = |name: &str| -> Result<Vec<TraitNode>, String> {
-            let n = rules
-                .iter()
-                .find(|n| n.key.eq_ignore_ascii_case(name))
-                .ok_or_else(|| format!("rules lack {name}"))?;
-            parse_trait_nodes(name, &n.value.nodes).map_err(|e| e.to_string())
+        let title = map.section("Title").map_or("", MiniYaml::value_str);
+        let (player, world) = match player_and_world(data, fs, map.section("Rules")) {
+            Ok(actors) => actors,
+            Err(e) => {
+                log::info!(target: "debug", "Failed to load rules for `{title}` with error: {e}");
+                player_and_world(data, &data.file_system, None)?
+            }
         };
-        let (player, world) = (actor("Player")?, actor("World")?);
         let players = map_players(map.section_nodes("Players"));
         let spawn_points = map
             .section_nodes("Actors")
@@ -416,7 +415,7 @@ impl ModLobbyRules {
 
         Ok(MapInfo {
             uid: map.uid.clone(),
-            title: map.section("Title").map_or("", MiniYaml::value_str).to_string(),
+            title: title.to_string(),
             spawn_points,
             status,
             options: self.lobby_options(&player, &world, messages),
@@ -748,6 +747,66 @@ fn defines_unsafe_custom_rules(map: &MapPackage, fs: &MapFs) -> bool {
             .and_then(|d| MiniYaml::from_bytes(&d, f, true).ok())
             .is_some_and(|nodes| flagged(&nodes))
     })
+}
+
+/// Port of `IsLoadableRuleDefinition` of `MapPreview`: the definitions that the world and player actors can inherit.
+fn is_loadable_rule_definition(n: &MiniYamlNode) -> bool {
+    n.key.starts_with('^') || n.key.eq_ignore_ascii_case("world") || n.key.eq_ignore_ascii_case("player")
+}
+
+/// The traits of the player and the world actor, merged from the mod rules and `map_rules` like the minimal loader of
+/// `MapPreview.SetCustomRules`, which merges only the definitions these actors can inherit.
+fn player_and_world(
+    data: &ModData,
+    fs: &dyn rustora_fs::ReadFs,
+    map_rules: Option<&MiniYaml>,
+) -> Result<(Vec<TraitNode>, Vec<TraitNode>), String> {
+    let rules = ModData::load_yaml_where(fs, &data.manifest.rules, map_rules, is_loadable_rule_definition).map_err(|e| e.to_string())?;
+    let actor = |name: &str| -> Result<Vec<TraitNode>, String> {
+        let n = rules
+            .iter()
+            .find(|n| n.key.eq_ignore_ascii_case(name))
+            .ok_or_else(|| format!("rules lack {name}"))?;
+        parse_trait_nodes(name, &n.value.nodes).map_err(|e| e.to_string())
+    };
+    Ok((actor("Player")?, actor("World")?))
+}
+
+/// The error of the custom rules of `map` in the package `package`, like the error of `MapPreview.LoadRuleset`
+/// that makes `MapStatusCache` call a map incompatible. It merges the definitions of the rule sections that the map
+/// has and reads the trait nodes of its actors, but does not create the trait infos.
+pub fn custom_rules_error(data: &ModData, package: &Arc<dyn Package>, map: &MapPackage) -> Option<String> {
+    let fs = MapFs {
+        package: package.as_ref(),
+        fs: &data.file_system,
+    };
+    let manifest = &data.manifest;
+    let sections = [
+        ("Rules", &manifest.rules),
+        ("Weapons", &manifest.weapons),
+        ("Voices", &manifest.voices),
+        ("Notifications", &manifest.notifications),
+        ("Music", &manifest.music),
+        ("ModelSequences", &manifest.model_sequences),
+    ];
+    for (section, files) in sections {
+        let Some(custom) = map.section(section) else {
+            continue;
+        };
+        let nodes = match ModData::load_yaml(&fs, files, Some(custom)) {
+            Ok(nodes) => nodes,
+            Err(e) => return Some(e.to_string()),
+        };
+        if section == "Rules"
+            && let Some(e) = nodes
+                .iter()
+                .filter(|n| !n.key.starts_with('^'))
+                .find_map(|n| parse_trait_nodes(&n.key, &n.value.nodes).err())
+        {
+            return Some(e.to_string());
+        }
+    }
+    None
 }
 
 #[cfg(test)]

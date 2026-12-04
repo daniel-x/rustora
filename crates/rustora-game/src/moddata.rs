@@ -77,6 +77,17 @@ impl ModData {
     /// Port of `MiniYaml.Load`: parses `files` (plus files listed in the map rule value), appends
     /// inline map rules and merges everything.
     pub fn load_yaml(fs: &dyn ReadFs, files: &[String], map_rules: Option<&MiniYaml>) -> Result<Vec<MiniYamlNode>, GameError> {
+        Self::load_yaml_where(fs, files, map_rules, |_| true)
+    }
+
+    /// [`ModData::load_yaml`] with only the top level nodes of each source that `keep` accepts, like the merge of
+    /// `MapPreview.SetCustomRules`.
+    pub fn load_yaml_where(
+        fs: &dyn ReadFs,
+        files: &[String],
+        map_rules: Option<&MiniYaml>,
+        keep: fn(&MiniYamlNode) -> bool,
+    ) -> Result<Vec<MiniYamlNode>, GameError> {
         let mut all: Vec<String> = files.to_vec();
         if let Some(v) = map_rules.and_then(|m| m.value.as_deref()) {
             all.extend(split_list(Some(v)));
@@ -84,10 +95,12 @@ impl ModData {
         let mut sources = Vec::with_capacity(all.len() + 1);
         for f in &all {
             let data = fs.open(f).map_err(|e| GameError::Data(e.to_string()))?;
-            sources.push(MiniYaml::from_bytes(&data, f, true)?);
+            let mut nodes = MiniYaml::from_bytes(&data, f, true)?;
+            nodes.retain(keep);
+            sources.push(nodes);
         }
         if let Some(m) = map_rules.filter(|m| !m.nodes.is_empty()) {
-            sources.push(m.nodes.clone());
+            sources.push(m.nodes.iter().filter(|n| keep(n)).cloned().collect());
         }
         Ok(MiniYaml::merge(sources)?)
     }

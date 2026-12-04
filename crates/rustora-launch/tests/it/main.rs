@@ -3,6 +3,7 @@
 
 //! The integration tests of rustora-launch in one binary, so that the workspace is linked once, not once per test file.
 
+mod broken_map_rules;
 mod mod_probe;
 mod muzzle_flash;
 mod nuke_missile;
