@@ -117,6 +117,13 @@ only while the server list or a multiplayer lobby is open.
 for its game and ends with that client. It finds the mod data and the support directory like the client. Single
 player games run their server inside the client.
 
+Besides the OpenRA protocol on its TCP port, the server accepts WebTransport sessions on the UDP port with the same
+number, from any origin, so browser clients can connect too. In a game, these clients send and receive their orders
+as compact datagrams, which repeat what the other side has not acknowledged yet. rustora clients switch to
+WebTransport when a server offers it and stay on TCP otherwise; OpenRA clients and servers keep using TCP.
+`--disable-web-transport` turns it off, and `--web-transport-certificate <pem> --web-transport-key <pem>` replace
+the self-signed certificate. `docs/webtransport-protocol.md` describes the protocol.
+
 ## Packaging
 
 `packaging/linux/package.sh`, `packaging/windows/package.ps1` and `packaging/macos/package.sh` build

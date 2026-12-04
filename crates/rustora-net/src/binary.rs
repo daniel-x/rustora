@@ -56,6 +56,29 @@ impl<'a> Reader<'a> {
         Ok(f32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
     }
 
+    /// An unsigned LEB128 varint of at most 10 bytes, the integers of the compact WebTransport protocol.
+    pub fn uvar(&mut self) -> Result<u64, NetError> {
+        let mut value = 0u64;
+        for shift in (0..70).step_by(7) {
+            let b = self.u8()?;
+            let bits = (b & 0x7f) as u64;
+            if shift == 63 && bits > 1 {
+                return Err(NetError::Invalid("varint overflow".into()));
+            }
+            value |= bits << shift;
+            if b & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        Err(NetError::Invalid("varint too long".into()))
+    }
+
+    /// A zigzag encoded signed varint: 0, -1, 1, -2, ... as 0, 1, 2, 3, ...
+    pub fn ivar(&mut self) -> Result<i64, NetError> {
+        let v = self.uvar()?;
+        Ok((v >> 1) as i64 ^ -((v & 1) as i64))
+    }
+
     /// `BinaryReader.ReadString`: 7-bit encoded byte length, then UTF-8.
     pub fn string(&mut self) -> Result<String, NetError> {
         let mut len = 0usize;
@@ -103,6 +126,24 @@ impl Writer {
 
     pub fn i64(&mut self, v: i64) {
         self.data.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// An unsigned LEB128 varint, see [`Reader::uvar`].
+    pub fn uvar(&mut self, mut v: u64) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                self.data.push(b);
+                return;
+            }
+            self.data.push(b | 0x80);
+        }
+    }
+
+    /// A zigzag encoded signed varint, see [`Reader::ivar`].
+    pub fn ivar(&mut self, v: i64) {
+        self.uvar(((v << 1) ^ (v >> 63)) as u64);
     }
 
     pub fn string(&mut self, s: &str) {

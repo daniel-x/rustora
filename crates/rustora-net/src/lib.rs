@@ -5,6 +5,7 @@
 
 pub mod beacon;
 pub mod binary;
+pub mod compact;
 pub mod extensions;
 pub mod game_save;
 pub mod game_server;
@@ -16,6 +17,7 @@ pub mod order;
 pub mod session;
 pub mod stream;
 pub mod web;
+pub mod webtransport;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetError {

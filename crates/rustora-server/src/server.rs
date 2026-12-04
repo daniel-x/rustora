@@ -28,9 +28,11 @@ use rustora_net::lobby_setup::InitialLobby;
 use rustora_net::order::{Packet, RawOrder, SYNC_HASH_ORDER_LENGTH, order_type};
 use rustora_net::session::{Client, ClientState, ConnectionQuality, Global, Session};
 use rustora_net::stream::{ByteStream, PipeEnd, pipe};
+use rustora_net::webtransport::{self, ServerEndpoint, SessionHandler};
 
 use crate::auth::{PlayerProfile, check_profile};
 use crate::connection::{ClientOrigin, Connection, Event, run_time};
+use crate::datagrams::DatagramState;
 use crate::forensics::{Forensics, MAX_CAPTURE_BYTES, frame_bytes, log_malformed, save_capture};
 use crate::geoip::{self, GeoIp};
 use crate::master_server::MasterServerPinger;
@@ -45,6 +47,8 @@ const CONN_TIMEOUT: u64 = 60000;
 const DEFAULT_PLAYER_NAME: &str = "Commander";
 const LOCAL_GAME_NAME: &str = "Skirmish Game";
 const DEFAULT_MOTD: &str = "Welcome, have fun and good luck!";
+/// The most events the server handles in a row before it runs its periodic work and sends due datagrams.
+const EVENT_BATCH: usize = 64;
 pub const WHITE: Color = Color::from_argb(255, 255, 255, 255);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +107,11 @@ pub struct ServerSettings {
     /// rustora: the milliseconds after which a multiplayer server drops a client that sent no order in the lobby.
     /// The client gets a warning a minute before, or halfway for timeouts below two minutes. 0 disables it.
     pub idle_timeout: u64,
+    /// rustora: a multiplayer server also accepts WebTransport clients on the UDP port with the number of its TCP port.
+    pub enable_web_transport: bool,
+    /// rustora: PEM files of the WebTransport certificate chain and its key, which a certificate authority signed.
+    /// Without them the server uses a self-signed certificate that clients pin by its hash.
+    pub web_transport_certificate: Option<(PathBuf, PathBuf)>,
 }
 
 impl Default for ServerSettings {
@@ -138,6 +147,8 @@ impl Default for ServerSettings {
             nat_port_mapping_lifetime: 36000,
             initial_lobby: InitialLobby::Plain,
             idle_timeout: 30 * 60 * 1000,
+            enable_web_transport: true,
+            web_transport_certificate: None,
         }
     }
 }
@@ -270,6 +281,13 @@ fn create_frame(client: i32, frame: i32, data: &[u8]) -> Vec<u8> {
     v
 }
 
+/// The sender, frame number and data of a frame that [`create_frame`] made.
+fn split_frame(frame: &[u8]) -> Option<(i32, i32, &[u8])> {
+    let from = i32::from_le_bytes(frame.get(4..8)?.try_into().ok()?);
+    let number = i32::from_le_bytes(frame.get(8..12)?.try_into().ok()?);
+    Some((from, number, &frame[12..]))
+}
+
 fn create_ack_frame(frame: i32, count: u8) -> Vec<u8> {
     create_frame(0, frame, &[order_type::ACK, count])
 }
@@ -348,6 +366,41 @@ fn listen_loop(listener: TcpListener, events: Sender<Event>, accepting: Arc<Atom
     }
 }
 
+/// Hands the sessions and datagrams of the WebTransport endpoint to the server thread as events.
+struct WebTransportEvents(Sender<Event>);
+
+impl SessionHandler for WebTransportEvents {
+    fn session(&self, id: u64, session: webtransport::Session) {
+        let _ = self.0.send(Event::WebTransport(id, session));
+    }
+
+    fn datagram(&self, id: u64, data: Vec<u8>) {
+        let _ = self.0.send(Event::Datagram { session: id, data });
+    }
+}
+
+/// Opens the WebTransport endpoint on the UDP port with the number of the TCP port. A server without it still serves
+/// TCP clients.
+fn start_web_transport(settings: &ServerSettings, events: Sender<Event>) -> Option<ServerEndpoint> {
+    let certificate = match &settings.web_transport_certificate {
+        Some((certificate, key)) => webtransport::Certificate::Files {
+            certificate: certificate.clone(),
+            key: key.clone(),
+        },
+        None => webtransport::Certificate::SelfSigned,
+    };
+    match ServerEndpoint::start(settings.listen_port, certificate, Arc::new(WebTransportEvents(events))) {
+        Ok(endpoint) => {
+            log::info!(target: "server", "WebTransport on UDP port {}", settings.listen_port);
+            Some(endpoint)
+        }
+        Err(e) => {
+            log::warn!(target: "server", "No WebTransport on UDP port {}: {e}", settings.listen_port);
+            None
+        }
+    }
+}
+
 /// Connects a client in the same process to a server through an in-memory pipe.
 #[derive(Clone)]
 pub struct LocalConnector {
@@ -408,6 +461,8 @@ pub struct Server {
     pub(crate) master_server: MasterServerPinger,
     pending_authentication: HashMap<i32, Client>,
     port_forward: Option<PortForward>,
+    /// The WebTransport endpoint of a multiplayer server, if it could open its port.
+    web_transport: Option<ServerEndpoint>,
     world_players: Vec<Option<WorldPlayer>>,
     sync_for_frame: HashMap<i32, Vec<u8>>,
     last_defeat_state_frame: i32,
@@ -527,8 +582,11 @@ impl Server {
         };
         map.load_map_settings(&mut lobby);
         let master_server = MasterServerPinger::start(&mut random, is_multiplayer);
+        let web_transport = (is_multiplayer && settings.enable_web_transport)
+            .then(|| start_web_transport(&settings, events_tx.clone()))
+            .flatten();
         let port_forward = if settings.discover_nat_devices && is_multiplayer {
-            PortForward::try_forward(settings.listen_port, settings.nat_port_mapping_lifetime)
+            PortForward::try_forward(settings.listen_port, settings.nat_port_mapping_lifetime, web_transport.is_some())
                 .inspect_err(|e| log::info!(target: "nat", "Port forwarding failed: {e}"))
                 .ok()
         } else {
@@ -557,6 +615,7 @@ impl Server {
             master_server,
             pending_authentication: HashMap::default(),
             port_forward,
+            web_transport,
             world_players: Vec::new(),
             sync_for_frame: HashMap::default(),
             last_defeat_state_frame: 0,
@@ -590,9 +649,14 @@ impl Server {
                 .look_up_master_server(run_time(self.start), &self.settings.server_advertise_url);
         }
         while self.state != ServerState::ShuttingDown {
-            if let Ok(e) = self.events_rx.recv_timeout(Duration::from_secs(1)) {
+            if let Ok(e) = self.events_rx.recv_timeout(self.time_to_flush_datagrams()) {
                 self.handle_event(e);
+                let more: Vec<Event> = self.events_rx.try_iter().take(EVENT_BATCH).collect();
+                for e in more {
+                    self.handle_event(e);
+                }
             }
+            self.flush_datagrams();
             self.pinger_tick();
             self.idle_tick();
             self.vote_kick_tick();
@@ -622,11 +686,48 @@ impl Server {
             c.dispose();
         }
         self.conns.clear();
+        self.web_transport = None;
+    }
+
+    /// How long the server may wait for events before a WebTransport client needs a datagram, at most a second.
+    fn time_to_flush_datagrams(&self) -> Duration {
+        let now = Instant::now();
+        self.conns
+            .iter()
+            .filter_map(|c| c.datagrams.as_ref().filter(|d| d.active)?.time_to_flush(now))
+            .fold(Duration::from_secs(1), Duration::min)
+    }
+
+    /// Sends the due datagrams, and the batches that do not fit into one over the stream.
+    fn flush_datagrams(&mut self) {
+        let now = Instant::now();
+        let latency = self.order_latency;
+        for c in &mut self.conns {
+            let Some(d) = c.datagrams.as_mut().filter(|d| d.active) else {
+                continue;
+            };
+            if let Some(packet) = d.flush(latency, now) {
+                c.try_send_data(create_frame(0, 0, &packet));
+            }
+        }
     }
 
     fn handle_event(&mut self, event: Event) {
         match event {
-            Event::Connect(socket, origin) => self.accept_connection(socket, origin),
+            Event::Connect(socket, origin) => self.accept_connection(socket, origin, None),
+            Event::WebTransport(session, s) => {
+                let datagrams = DatagramState::new(session, s.datagrams);
+                self.accept_connection(Box::new(s.stream), ClientOrigin::Network(s.remote), Some(datagrams));
+            }
+            Event::Datagram { session, data } => {
+                let player = self
+                    .conns
+                    .iter()
+                    .find(|c| c.datagrams.as_ref().is_some_and(|d| d.session == session));
+                if let Some(player_index) = player.map(|c| c.player_index) {
+                    self.receive_batch(player_index, &data);
+                }
+            }
             Event::Packet {
                 player_index,
                 frame,
@@ -635,7 +736,7 @@ impl Server {
             } => {
                 let delay = run_time(self.start).saturating_sub(received_ms);
                 self.max_packet_delay = self.max_packet_delay.max(delay);
-                self.receive_orders(player_index, frame, &data);
+                self.receive_orders(player_index, frame, &data, true);
             }
             Event::Ping { player_index, history, .. } => self.receive_ping(player_index, &history),
             Event::Disconnect { player_index, reason } => {
@@ -719,14 +820,15 @@ impl Server {
         i
     }
 
-    fn accept_connection(&mut self, socket: Box<dyn ByteStream>, origin: ClientOrigin) {
+    fn accept_connection(&mut self, socket: Box<dyn ByteStream>, origin: ClientOrigin, datagrams: Option<DatagramState>) {
         if self.state != ServerState::WaitingPlayers {
+            socket.shutdown_stream();
             return;
         }
         let bytes: Vec<u8> = (0..256).map(|_| self.random.next() as u8).collect();
         let token = base64::engine::general_purpose::STANDARD.encode(bytes);
         let index = self.choose_free_player_index();
-        let conn = match Connection::new(
+        let mut conn = match Connection::new(
             index,
             token.clone(),
             socket,
@@ -744,14 +846,20 @@ impl Server {
         let mut hello = HANDSHAKE_PROTOCOL.to_le_bytes().to_vec();
         hello.extend_from_slice(&index.to_le_bytes());
         conn.try_send_data(hello);
+        let offer = self.web_transport.as_ref().filter(|_| datagrams.is_none());
         let request = HandshakeRequest {
             mod_id: Some(self.game_mod.data.manifest.id.clone()),
             version: Some(self.game_mod.data.manifest.metadata.version.clone()),
             auth_token: Some(token),
+            web_transport_port: offer.map_or(0, |_| self.settings.listen_port as i32),
+            web_transport_protocol: offer.map_or(0, |_| rustora_net::compact::PROTOCOL_VERSION),
+            web_transport_certificate_hash: offer.and_then(ServerEndpoint::certificate_hash),
         };
         let order = RawOrder::handshake("HandshakeRequest", &request.serialize());
         conn.try_send_data(create_frame(0, 0, &order.serialize()));
-        log::info!(target: "server", "Client {index}: Connection from {}.", conn.origin);
+        let transport = if datagrams.is_some() { " over WebTransport" } else { "" };
+        log::info!(target: "server", "Client {index}: Connection from {}{transport}.", conn.origin);
+        conn.datagrams = datagrams;
         if let Some(ip) = conn.origin.ip() {
             let now = run_time(self.start);
             self.forensics.look_up_master_server(now, &self.settings.server_advertise_url);
@@ -989,8 +1097,15 @@ impl Server {
         }
     }
 
-    /// `DispatchFrameToClient`: drops the client if sending fails.
+    /// `DispatchFrameToClient`: drops the client if sending fails. The in-game frames of a WebTransport client that
+    /// switched to datagrams go to its datagram queue instead.
     fn dispatch_frame_to_client(&mut self, player_index: i32, frame: Vec<u8>) {
+        if let Some(d) = self.conn_mut(player_index).and_then(|c| c.datagrams.as_mut()).filter(|d| d.active)
+            && let Some((from, number, data)) = split_frame(&frame).filter(|(_, number, _)| *number != 0)
+        {
+            d.push(from, number, data);
+            return;
+        }
         let sent = self.conn(player_index).is_some_and(|c| c.try_send_data(frame));
         if !sent {
             self.drop_client(player_index);
@@ -1157,8 +1272,28 @@ impl Server {
         self.dispatch_server_orders_to_clients(0, &RawOrder::from_target_string(order, text, true).serialize());
     }
 
-    fn receive_orders(&mut self, player_index: i32, frame: i32, data: &[u8]) {
-        let Some((validated, origin)) = self.conn(player_index).map(|c| (c.validated, c.origin.to_string())) else {
+    /// Logs and captures a protocol violation of client `player_index` and drops the client.
+    fn drop_malformed(&mut self, player_index: i32, what: &str, frame: i32, data: &[u8]) {
+        let origin = self.conn(player_index).map(|c| c.origin.to_string()).unwrap_or_default();
+        let bytes = match self.conn(player_index).and_then(|c| c.capture.clone()) {
+            Some(before_handshake) => before_handshake,
+            None => frame_bytes(frame, data),
+        };
+        let capture = save_capture(&self.captures_dir(), player_index, &origin, &bytes);
+        log_malformed(what, player_index, &origin, frame, data, capture.as_deref());
+        if let Some(c) = self.conn_mut(player_index) {
+            c.drop_reason = Some(format!("sent {what}"));
+        }
+        self.drop_client(player_index);
+    }
+
+    /// Handles a frame of client `player_index`. Its order frames get an `Ack` when `acknowledge` is set; the ticks
+    /// of a WebTransport batch do not, the batch answer acknowledges them.
+    fn receive_orders(&mut self, player_index: i32, frame: i32, data: &[u8], acknowledge: bool) {
+        let Some((validated, origin, datagrams)) = self
+            .conn(player_index)
+            .map(|c| (c.validated, c.origin.to_string(), c.datagrams.as_ref().map(|d| d.active)))
+        else {
             return;
         };
         self.forensics.received(run_time(self.start), player_index, &origin);
@@ -1172,28 +1307,25 @@ impl Server {
             Some("orders before the handshake")
         } else if frame != 0 && !is_forwardable(player_index, frame, data) {
             Some("order data that does not parse")
+        } else if frame != 0 && acknowledge && datagrams == Some(true) {
+            Some("stream orders after the switch to datagrams")
         } else {
             None
         };
         if let Some(what) = malformed {
-            let bytes = match self.conn(player_index).and_then(|c| c.capture.clone()) {
-                Some(before_handshake) => before_handshake,
-                None => frame_bytes(frame, data),
-            };
-            let capture = save_capture(&self.captures_dir(), player_index, &origin, &bytes);
-            log_malformed(what, player_index, &origin, frame, data, capture.as_deref());
-            if let Some(c) = self.conn_mut(player_index) {
-                c.drop_reason = Some(format!("sent {what}"));
-            }
-            self.drop_client(player_index);
-            return;
+            return self.drop_malformed(player_index, what, frame, data);
         }
         if frame == 0 {
-            self.interpret_server_orders(player_index, data);
+            match rustora_net::compact::from_stream_packet(data).filter(|_| datagrams.is_some()) {
+                Some(batch) => self.receive_batch(player_index, batch),
+                None => self.interpret_server_orders(player_index, data),
+            }
         } else {
             if data.first() != Some(&order_type::SYNC_HASH) {
                 frame += self.order_latency;
-                self.dispatch_frame_to_client(player_index, create_ack_frame(frame, 1));
+                if acknowledge {
+                    self.dispatch_frame_to_client(player_index, create_ack_frame(frame, 1));
+                }
                 if let Some(b) = &mut self.order_buffer {
                     b.add_order_timestamp(player_index);
                 }
@@ -1205,6 +1337,43 @@ impl Server {
         }
         if let Some(save) = &mut self.game_save {
             save.dispatch_orders(player_index, frame, data);
+        }
+    }
+
+    /// Handles a compact batch of a WebTransport client, from a datagram or the stream: the ticks it has not sent
+    /// before become order and sync frames like those of a TCP client. The first batch switches the client's in-game
+    /// frames to datagrams; a marker on the stream tells the client which frames went over the stream before.
+    fn receive_batch(&mut self, player_index: i32, data: &[u8]) {
+        let batch = match rustora_net::compact::ClientBatch::decode(data) {
+            Ok(b) => b,
+            Err(e) => return self.drop_malformed(player_index, &format!("a malformed batch ({e})"), 0, data),
+        };
+        if !self.is_validated(player_index) {
+            return self.drop_malformed(player_index, "a batch before the handshake", 0, data);
+        }
+        if self.state != ServerState::GameStarted {
+            return;
+        }
+        let latency = self.order_latency;
+        let Some(d) = self.conn_mut(player_index).and_then(|c| c.datagrams.as_mut()) else {
+            return;
+        };
+        let marker = (!d.active).then(|| d.marker(latency));
+        let ticks = d.accept(batch);
+        if let Some(marker) = marker
+            && let Some(c) = self.conn(player_index)
+        {
+            c.try_send_data(create_frame(0, 0, &marker));
+        }
+        for tick in ticks {
+            let invalid = tick.frame <= 0 || tick.syncs.iter().any(|s| s.frame <= 0);
+            if invalid {
+                return self.drop_malformed(player_index, "a batch with frames before the game", 0, data);
+            }
+            self.receive_orders(player_index, tick.frame, &tick.order_data(), false);
+            for sync in &tick.syncs {
+                self.receive_orders(player_index, sync.frame, &sync.data(), false);
+            }
         }
     }
 

@@ -34,7 +34,7 @@ fn usage(problem: &str) -> ! {
          [--name <text>] [--password <text>] [--seed <int>] [--dependent] \
          [--enable-singleplayer] [--enable-sync-reports] [--disable-geoip] [--advertise-online] [--discover-nat-devices] [--require-authentication] [--profile-whitelist <id,id>] \
          [--profile-blacklist <id,id>] [--player-profile-url <url>] [--server-advertise-url <url>] \
-         [--idle-timeout <seconds>]"
+         [--idle-timeout <seconds>] [--disable-web-transport] [--web-transport-certificate <pem> --web-transport-key <pem>]"
     );
     std::process::exit(2);
 }
@@ -70,6 +70,8 @@ fn main() {
     let mut mod_id = "ra".to_string();
     let mut map_packages = Vec::new();
     let mut settings = ServerSettings::default();
+    let mut certificate = None;
+    let mut key = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = || args.next().unwrap_or_else(|| usage(&format!("{a} needs a value")));
@@ -101,9 +103,17 @@ fn main() {
                 let seconds: u64 = value().parse().unwrap_or_else(|_| usage("invalid idle timeout"));
                 settings.idle_timeout = seconds * 1000;
             }
+            "--disable-web-transport" => settings.enable_web_transport = false,
+            "--web-transport-certificate" => certificate = Some(PathBuf::from(value())),
+            "--web-transport-key" => key = Some(PathBuf::from(value())),
             _ => usage(&format!("unknown argument {a}")),
         }
     }
+    settings.web_transport_certificate = match (certificate, key) {
+        (Some(certificate), Some(key)) => Some((certificate, key)),
+        (None, None) => None,
+        _ => usage("--web-transport-certificate and --web-transport-key go together"),
+    };
     let engine = engine
         .or_else(rustora_fs::Platform::find_engine_dir)
         .unwrap_or_else(|| usage("no RA mod data (mods/ra/mod.yaml) found next to the executable; pass --engine-dir"));

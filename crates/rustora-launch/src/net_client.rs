@@ -24,13 +24,19 @@ use rustora_engine::order_manager::{Connection, Incoming};
 use rustora_engine::world::World;
 use rustora_fs::Platform;
 use rustora_game::moddata::ModData;
+use rustora_net::compact::{self, EntryReceiver, ServerBatch, SyncReport, Tick, TickSender};
 use rustora_net::handshake::{HANDSHAKE_PROTOCOL, HandshakeRequest, HandshakeResponse, ORDERS_PROTOCOL};
 use rustora_net::order::{OrderPacket, Packet, RawOrder, hex_dump, order_type};
 use rustora_net::session::{Client, ClientState, Session};
+use rustora_net::webtransport::{self, DatagramLink};
 
 use crate::skirmish::BotSpec;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the client tries a WebTransport session that the server offers before it stays on TCP.
+const WEB_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(3);
+/// The shortest time after which the client repeats a batch that the server has not answered.
+const MIN_RESEND: Duration = Duration::from_millis(30);
 /// The longest silence of the server before the client treats the connection as lost. OpenRA and rustora
 /// servers ping every client once a second, so only a dead connection stays silent this long. Without it, a
 /// connection whose end the client never learns of, for example after a network change, would look alive.
@@ -49,11 +55,36 @@ fn read_i32(stream: &mut dyn ByteStream) -> std::io::Result<i32> {
     Ok(i32::from_le_bytes(b))
 }
 
+/// Reads the handshake version, which must match, and the client index, which a server sends first.
+fn read_hello(stream: &mut dyn ByteStream) -> Result<i32, String> {
+    let protocol = read_i32(stream).map_err(|e| e.to_string())?;
+    if protocol != HANDSHAKE_PROTOCOL {
+        return Err(format!(
+            "Handshake protocol version mismatch. Server={protocol} Client={HANDSHAKE_PROTOCOL}"
+        ));
+    }
+    read_i32(stream).map_err(|e| e.to_string())
+}
+
 /// The silence after which the client logs a gap, to find where a connection stalls.
 pub const DIAGNOSTIC_GAP: Duration = Duration::from_secs(5);
 
-/// Reads the frames of the server until the connection ends. A frame grows as its data arrives, so a declared length
-/// does not reserve memory by itself.
+/// Reads the rest of a frame of the server after its length: the sender and the data. The data grows as it arrives,
+/// so a declared length does not reserve memory by itself.
+fn read_frame_after_length(stream: &mut dyn ByteStream, length: i32) -> std::io::Result<(i32, Vec<u8>)> {
+    let client = read_i32(stream)?;
+    if length <= 0 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut data = Vec::new();
+    stream.take(length as u64).read_to_end(&mut data)?;
+    if data.len() < length as usize {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok((client, data))
+}
+
+/// Reads the frames of the server until the connection ends.
 fn receive_loop(mut stream: Box<dyn ByteStream>, packets: std::sync::mpsc::Sender<(i32, Vec<u8>)>) -> std::io::Result<()> {
     let mut last_packet = Instant::now();
     loop {
@@ -63,18 +94,52 @@ fn receive_loop(mut stream: Box<dyn ByteStream>, packets: std::sync::mpsc::Sende
             log::warn!(target: "client", "The server sent nothing for {:.1} s.", gap.as_secs_f64());
         }
         last_packet = Instant::now();
-        let client = read_i32(stream.as_mut())?;
-        if length <= 0 {
-            return Err(std::io::ErrorKind::InvalidData.into());
-        }
-        let mut data = Vec::new();
-        (&mut *stream).take(length as u64).read_to_end(&mut data)?;
-        if data.len() < length as usize {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        if packets.send((client, data)).is_err() {
+        let packet = read_frame_after_length(stream.as_mut(), length)?;
+        if packets.send(packet).is_err() {
             return Ok(());
         }
+    }
+}
+
+/// The WebTransport offer of a `HandshakeRequest` packet: the port and the certificate hash, if the server makes one
+/// in the compact protocol version of this client.
+fn web_transport_offer(from: i32, data: &[u8]) -> Option<(u16, Option<String>)> {
+    let Ok(Packet::Orders(packet)) = Packet::parse(from, data) else {
+        return None;
+    };
+    let order = packet.orders.iter().find(|o| o.order_string == "HandshakeRequest")?;
+    let request = HandshakeRequest::deserialize(order.target_string.as_deref()?, "HandshakeRequest").ok()?;
+    if request.web_transport_protocol != compact::PROTOCOL_VERSION {
+        return None;
+    }
+    let port = u16::try_from(request.web_transport_port).ok().filter(|&p| p != 0)?;
+    Some((port, request.web_transport_certificate_hash.filter(|h| !h.is_empty())))
+}
+
+/// The host part of `address`: `host:port` or `[ipv6]:port`.
+fn host_of(address: &str) -> &str {
+    let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
+    host.trim_start_matches('[').trim_end_matches(']')
+}
+
+/// The datagrams of a WebTransport connection in a game (`rustora_net::compact`): the ticks the server has not
+/// acknowledged and the entries accepted from the server.
+struct Datagrams {
+    link: DatagramLink,
+    received: Receiver<Vec<u8>>,
+    ticks: TickSender,
+    entries: EntryReceiver,
+    /// The server's marker arrived on the stream, after the frames it sent there before the switch to datagrams.
+    ready: bool,
+    order_latency: i32,
+    /// The entry acknowledgement of the last batch the client sent.
+    sent_ack: u64,
+    last_sent: Instant,
+}
+
+impl Datagrams {
+    fn resend_interval(&self) -> Duration {
+        MIN_RESEND.max(self.link.rtt() * 5 / 4)
     }
 }
 
@@ -89,6 +154,10 @@ pub struct NetworkConnection {
     sent_immediate_orders: VecDeque<Vec<RawOrder>>,
     sent_sync: VecDeque<(i32, i32, u64)>,
     queued_sync: Vec<(i32, i32, u64)>,
+    /// The datagrams of a WebTransport connection; `None` for TCP and in-process connections.
+    datagrams: Option<Datagrams>,
+    /// Frames from compact batches in the form of OpenRA frames, which go before the frames still in `received`.
+    injected: VecDeque<(i32, Vec<u8>)>,
     recorder: Option<ReplayRecorder>,
     /// The address of the server, for the log of malformed packets.
     server: String,
@@ -109,31 +178,79 @@ impl NetworkConnection {
         NetworkConnection::connect_with_timeout(address, RECEIVE_TIMEOUT)
     }
 
-    /// Connects like [`NetworkConnection::connect`] and treats `receive_timeout` of silence as a lost connection.
+    /// Connects like [`NetworkConnection::connect`] and treats `receive_timeout` of silence as a lost connection. When
+    /// the server's handshake request offers WebTransport, the client opens a session, leaves the TCP connection and
+    /// starts over on the session; if that fails, it stays on TCP.
     fn connect_with_timeout(address: &str, receive_timeout: Duration) -> Result<NetworkConnection, String> {
         let addresses: Vec<_> = address.to_socket_addrs().map_err(|e| format!("{address}: {e}"))?.collect();
-        let stream = addresses
+        let mut stream = addresses
             .iter()
             .find_map(|a| TcpStream::connect_timeout(a, CONNECT_TIMEOUT).ok())
             .ok_or_else(|| format!("Failed to connect to {address}"))?;
         stream.set_nodelay(true).map_err(|e| e.to_string())?;
         stream.set_read_timeout(Some(receive_timeout)).map_err(|e| e.to_string())?;
-        let mut connection = NetworkConnection::from_stream(Box::new(stream))?;
+        let client_id = read_hello(&mut stream)?;
+        let first = read_i32(&mut stream)
+            .and_then(|length| read_frame_after_length(&mut stream, length))
+            .ok();
+        let offer = first.as_ref().and_then(|(from, data)| web_transport_offer(*from, data));
+        let upgraded = offer.and_then(|(port, hash)| {
+            let host = match &hash {
+                Some(_) => stream
+                    .peer_addr()
+                    .map(|a| a.ip().to_string())
+                    .unwrap_or_else(|_| host_of(address).into()),
+                None => host_of(address).to_string(),
+            };
+            NetworkConnection::connect_web_transport(&host, port, hash.as_deref())
+                .inspect_err(|e| log::info!(target: "client", "Staying on TCP: {e}"))
+                .ok()
+        });
+        let mut connection = match upgraded {
+            Some(connection) => {
+                stream.shutdown_stream();
+                connection
+            }
+            None => NetworkConnection::start(Box::new(stream), client_id, first.into_iter().collect())?,
+        };
         connection.server = address.to_string();
+        Ok(connection)
+    }
+
+    /// Opens a WebTransport session and reads the handshake version and the client index from its stream.
+    fn connect_web_transport(host: &str, port: u16, hash: Option<&str>) -> Result<NetworkConnection, String> {
+        let (datagrams, received) = channel();
+        let session = webtransport::connect(host, port, hash, WEB_TRANSPORT_TIMEOUT, move |d| {
+            let _ = datagrams.send(d);
+        })?;
+        log::info!(target: "client", "Connected over WebTransport to {}.", session.remote);
+        let mut connection = NetworkConnection::from_stream(Box::new(session.stream))?;
+        connection.datagrams = Some(Datagrams {
+            link: session.datagrams,
+            received,
+            ticks: TickSender::default(),
+            entries: EntryReceiver::default(),
+            ready: false,
+            order_latency: 0,
+            sent_ack: 0,
+            last_sent: Instant::now(),
+        });
         Ok(connection)
     }
 
     /// Reads the handshake version and the client index from a connected `stream`.
     pub fn from_stream(mut stream: Box<dyn ByteStream>) -> Result<NetworkConnection, String> {
-        let protocol = read_i32(stream.as_mut()).map_err(|e| e.to_string())?;
-        if protocol != HANDSHAKE_PROTOCOL {
-            return Err(format!(
-                "Handshake protocol version mismatch. Server={protocol} Client={HANDSHAKE_PROTOCOL}"
-            ));
-        }
-        let client_id = read_i32(stream.as_mut()).map_err(|e| e.to_string())?;
+        let client_id = read_hello(stream.as_mut())?;
+        NetworkConnection::start(stream, client_id, Vec::new())
+    }
+
+    /// Starts the reader thread of `stream`, after the frames already read from it.
+    fn start(stream: Box<dyn ByteStream>, client_id: i32, read: Vec<(i32, Vec<u8>)>) -> Result<NetworkConnection, String> {
         let reader = stream.try_clone_stream().map_err(|e| e.to_string())?;
         let (send, received) = channel();
+        for packet in read {
+            let _ = send.send(packet);
+        }
         let connected = Arc::new(AtomicBool::new(true));
         let flag = connected.clone();
         std::thread::spawn(move || {
@@ -152,6 +269,8 @@ impl NetworkConnection {
             sent_immediate_orders: VecDeque::new(),
             sent_sync: VecDeque::new(),
             queued_sync: Vec::new(),
+            datagrams: None,
+            injected: VecDeque::new(),
             recorder: None,
             server: String::new(),
             recent: VecDeque::new(),
@@ -189,18 +308,86 @@ impl NetworkConnection {
         }
     }
 
-    /// `Send`: a packet followed by the queued sync packets; write errors show up on the reader thread.
+    /// `Send`: a packet followed by the queued sync packets; write errors show up on the reader thread. With
+    /// datagrams, the sync packets go with the next tick instead.
     fn send_packet(&mut self, packet: &[u8]) {
         let mut out = Vec::with_capacity(packet.len() + 4);
         out.extend_from_slice(&(packet.len() as i32).to_le_bytes());
         out.extend_from_slice(packet);
-        for s in std::mem::take(&mut self.queued_sync) {
+        let syncs = if self.datagrams.is_some() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.queued_sync)
+        };
+        for s in syncs {
             let q = Packet::serialize_sync(s.0, s.1, s.2);
             out.extend_from_slice(&(q.len() as i32).to_le_bytes());
             out.extend_from_slice(&q);
             self.sent_sync.push_back(s);
         }
         let _ = self.stream.write_all(&out);
+    }
+
+    /// Sends the pending ticks and the entry acknowledgement as a datagram, or over the stream when they do not fit.
+    fn send_batch(&mut self) {
+        let Some(d) = &mut self.datagrams else {
+            return;
+        };
+        let ack = d.entries.ack_seq();
+        d.sent_ack = ack;
+        d.last_sent = Instant::now();
+        let datagram = d.ticks.batch(ack).encode();
+        if datagram.len() <= d.link.max_size() && d.link.send(datagram) {
+            return;
+        }
+        let batch = d.ticks.take_for_stream(ack).encode();
+        let mut packet = 0i32.to_le_bytes().to_vec();
+        packet.extend(compact::stream_packet(&batch));
+        self.send_packet(&packet);
+    }
+
+    /// Takes the received datagrams and repeats the last batch when the server has not answered it in time.
+    fn pump_datagrams(&mut self) {
+        let Some(d) = &mut self.datagrams else {
+            return;
+        };
+        let received: Vec<Vec<u8>> = d.received.try_iter().collect();
+        for data in received {
+            match ServerBatch::decode(&data) {
+                Ok(batch) => self.apply_batch(batch, false),
+                Err(e) => self.log_malformed(&e.to_string(), 0, &data),
+            }
+        }
+        let resend = self.datagrams.as_ref().is_some_and(|d| {
+            let unanswered = d.ticks.has_pending() || d.entries.ack_seq() != d.sent_ack;
+            unanswered && d.last_sent.elapsed() >= d.resend_interval()
+        });
+        if resend {
+            self.send_batch();
+        }
+    }
+
+    /// Turns a server batch into OpenRA frames: an `Ack` for each tick it acknowledges for the first time, and its
+    /// entries in order once the server's marker arrived on the stream.
+    fn apply_batch(&mut self, batch: ServerBatch, from_stream: bool) {
+        let Some(d) = &mut self.datagrams else {
+            return;
+        };
+        d.ready |= from_stream;
+        d.order_latency = batch.order_latency;
+        for frame in d.ticks.acknowledge(batch.ack_tick) {
+            let mut ack = (frame + d.order_latency).to_le_bytes().to_vec();
+            ack.extend_from_slice(&[order_type::ACK, 1]);
+            self.injected.push_back((0, ack));
+        }
+        if !d.ready {
+            return;
+        }
+        for e in d.entries.accept(batch.entries) {
+            let mut data = e.frame.to_le_bytes().to_vec();
+            data.extend(e.payload.frame_data());
+            self.injected.push_back((e.from, data));
+        }
     }
 
     /// The ping reply. The queue length is reported as 0, the server does not use it yet.
@@ -229,11 +416,22 @@ impl NetworkConnection {
                 defeat_state,
             });
         }
+        self.pump_datagrams();
         loop {
-            let (from, data) = match self.received.try_recv() {
-                Ok(p) => p,
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return None,
+            let (from, data) = match self.injected.pop_front() {
+                Some(p) => p,
+                None => match self.received.try_recv() {
+                    Ok(p) => p,
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => return None,
+                },
             };
+            if let Some(batch) = self.stream_batch(from, &data) {
+                match ServerBatch::decode(batch) {
+                    Ok(batch) => self.apply_batch(batch, true),
+                    Err(e) => self.log_malformed(&e.to_string(), from, &data),
+                }
+                continue;
+            }
             if self.recent.len() == RECENT_PACKETS {
                 self.recent.pop_front();
             }
@@ -286,12 +484,43 @@ impl NetworkConnection {
     }
 }
 
+impl NetworkConnection {
+    /// The encoded batch of a compact packet that the server sent on the stream of a WebTransport connection.
+    fn stream_batch<'a>(&self, from: i32, data: &'a [u8]) -> Option<&'a [u8]> {
+        let frame_zero = data.get(..4) == Some(&[0; 4]);
+        (from == 0 && frame_zero && self.datagrams.is_some())
+            .then(|| compact::from_stream_packet(&data[4..]))
+            .flatten()
+    }
+}
+
 impl Connection for NetworkConnection {
     fn local_client_id(&self) -> i32 {
         self.client_id
     }
 
+    /// With datagrams, the orders and the queued sync packets go out as the next tick of a batch.
     fn send(&mut self, frame: i32, orders: Vec<RawOrder>) {
+        if let Some(d) = &mut self.datagrams {
+            let queued = std::mem::take(&mut self.queued_sync);
+            let syncs = queued
+                .iter()
+                .map(|&(frame, sync_hash, defeat_state)| SyncReport {
+                    frame,
+                    sync_hash,
+                    defeat_state,
+                })
+                .collect();
+            self.sent_sync.extend(queued);
+            d.ticks.push(Tick {
+                frame,
+                orders: orders.clone(),
+                syncs,
+            });
+            self.sent_orders.push_back(orders);
+            self.send_batch();
+            return;
+        }
         let packet = Packet::serialize_orders(frame, &orders);
         self.sent_orders.push_back(orders);
         self.send_packet(&packet);

@@ -29,15 +29,34 @@ pub struct HandshakeRequest {
     pub mod_id: Option<String>,
     pub version: Option<String>,
     pub auth_token: Option<String>,
+    /// rustora: the UDP port of the WebTransport protocol (`crate::webtransport`), 0 if the server has none. OpenRA
+    /// clients and older rustora clients ignore the WebTransport fields.
+    pub web_transport_port: i32,
+    /// rustora: the version of the compact protocol (`crate::compact::PROTOCOL_VERSION`).
+    pub web_transport_protocol: i32,
+    /// rustora: the hex SHA-256 hash of the server's self-signed certificate; empty for a certificate that a
+    /// certificate authority signed.
+    pub web_transport_certificate_hash: Option<String>,
 }
 
 impl HandshakeRequest {
     pub fn serialize(&self) -> String {
-        let fields = vec![
+        let mut fields = vec![
             field("Mod", &self.mod_id),
             field("Version", &self.version),
             field("AuthToken", &self.auth_token),
         ];
+        if self.web_transport_port != 0 {
+            fields.push(MiniYamlNode::with_value_str(
+                "WebTransportPort",
+                self.web_transport_port.to_string(),
+            ));
+            fields.push(MiniYamlNode::with_value_str(
+                "WebTransportProtocol",
+                self.web_transport_protocol.to_string(),
+            ));
+            fields.push(field("WebTransportCertificateHash", &self.web_transport_certificate_hash));
+        }
         nodes_to_string(&[MiniYamlNode::new("Handshake", MiniYaml::new(None, fields))])
     }
 
@@ -129,6 +148,29 @@ mod tests {
         assert_eq!(back.mod_id.as_deref(), Some("ra"));
         assert_eq!(back.orders_protocol, ORDERS_PROTOCOL);
         assert_eq!(back.client.name.as_deref(), Some("Commander"));
+    }
+
+    #[test]
+    fn request_carries_the_web_transport_fields_only_when_offered() {
+        let plain = HandshakeRequest {
+            mod_id: Some("ra".into()),
+            auth_token: Some("token".into()),
+            ..Default::default()
+        };
+        assert!(!plain.serialize().contains("WebTransport"));
+        let offered = HandshakeRequest {
+            web_transport_port: 1234,
+            web_transport_protocol: 1,
+            web_transport_certificate_hash: Some("ab".repeat(32)),
+            ..plain
+        };
+        let back = HandshakeRequest::deserialize(&offered.serialize(), "test").unwrap();
+        assert_eq!(back.auth_token.as_deref(), Some("token"));
+        assert_eq!(back.web_transport_port, 1234);
+        assert_eq!(back.web_transport_protocol, 1);
+        assert_eq!(back.web_transport_certificate_hash, offered.web_transport_certificate_hash);
+        let old = HandshakeRequest::deserialize("Handshake:\n\tMod: ra\n\tFutureField: 1\n", "test").unwrap();
+        assert_eq!(old.web_transport_port, 0);
     }
 
     #[test]

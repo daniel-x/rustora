@@ -53,6 +53,10 @@ impl std::fmt::Display for ClientOrigin {
 pub enum Event {
     /// A new client stream and where it comes from.
     Connect(Box<dyn ByteStream>, ClientOrigin),
+    /// A new WebTransport session and its number.
+    WebTransport(u64, rustora_net::webtransport::Session),
+    /// A datagram of the WebTransport session with this number.
+    Datagram { session: u64, data: Vec<u8> },
     Packet {
         player_index: i32,
         frame: i32,
@@ -100,6 +104,8 @@ pub struct Connection {
     /// The frames the client sent before its handshake was accepted, up to `forensics::MAX_CAPTURE_BYTES`, for the
     /// capture of a connection that breaks the protocol. `None` once the handshake is accepted.
     pub capture: Option<Vec<u8>>,
+    /// The datagrams of a WebTransport client; `None` for a TCP or in-process client.
+    pub datagrams: Option<crate::datagrams::DatagramState>,
     connected_at: Instant,
     send: Option<Sender<Vec<u8>>>,
     last_received: Arc<AtomicU64>,
@@ -165,6 +171,7 @@ impl Connection {
             idle_warned: false,
             drop_reason: None,
             capture: Some(Vec::new()),
+            datagrams: None,
             connected_at: Instant::now(),
             send: Some(send),
             last_received,

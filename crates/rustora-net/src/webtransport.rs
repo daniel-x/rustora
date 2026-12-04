@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) The rustora authors.
+
+//! WebTransport sessions for the game protocol, a rustora addition that OpenRA does not have
+//! (`docs/webtransport-protocol.md`). A session carries the OpenRA byte stream on one bidirectional stream, which
+//! server and client use like a TCP socket through an in-memory pipe, and the compact batches of
+//! [`crate::compact`] as datagrams. The sessions run on a tokio runtime with threads of its own.
+
+use std::io::{Read, Write};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use wtransport::endpoint::endpoint_side::Server;
+use wtransport::tls::Sha256Digest;
+use wtransport::{ClientConfig, Connection, Endpoint, Identity, RecvStream, SendStream, ServerConfig};
+
+use crate::stream::{ByteStream, PipeEnd, pipe};
+
+/// Self-signed certificates are valid for 13 days, within the 14 days that browsers accept for a certificate given
+/// by its hash, and get replaced after 12 days. Sessions that started before keep running.
+const CERTIFICATE_DAYS: u32 = 13;
+const CERTIFICATE_RENEWAL: Duration = Duration::from_secs(12 * 24 * 3600);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const KEEP_ALIVE: Duration = Duration::from_secs(5);
+/// How long a new session may take to open its stream.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a closed stream waits for the peer to close the session, so the last data still arrives.
+const LINGER: Duration = Duration::from_secs(3);
+const READ_BUFFER: usize = 16384;
+
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("WebTransport")
+            .enable_all()
+            .build()
+            .expect("the WebTransport runtime starts")
+    })
+}
+
+/// A SHA-256 certificate hash as 64 lowercase hex digits, the form of the handshake field.
+pub fn hash_to_hex(hash: &Sha256Digest) -> String {
+    let bytes: &[u8; 32] = hash.as_ref();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hash_from_hex(hex: &str) -> Option<Sha256Digest> {
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    let mut bytes = [0u8; 32];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(Sha256Digest::new(bytes))
+}
+
+/// Sends the datagrams of a session.
+#[derive(Clone)]
+pub struct DatagramLink {
+    connection: Connection,
+}
+
+impl DatagramLink {
+    /// Sends `data`; false if the session is closed or `data` is larger than [`DatagramLink::max_size`].
+    pub fn send(&self, data: Vec<u8>) -> bool {
+        self.connection.send_datagram(data).is_ok()
+    }
+
+    /// The largest datagram the session can send now, 0 if it cannot send datagrams.
+    pub fn max_size(&self) -> usize {
+        self.connection.max_datagram_size().unwrap_or(0)
+    }
+
+    /// The estimated round trip time of the session.
+    pub fn rtt(&self) -> Duration {
+        self.connection.rtt()
+    }
+}
+
+/// An established session: the OpenRA byte stream, the sender of datagrams and the address of the peer.
+pub struct Session {
+    pub stream: PipeEnd,
+    pub datagrams: DatagramLink,
+    pub remote: SocketAddr,
+}
+
+/// Connects the streams of `connection` to a pipe and hands received datagrams to `on_datagram`. Returns the end of
+/// the pipe for the protocol. Closing the pipe closes the session, and the end of the session closes the pipe.
+fn bridge(
+    connection: Connection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    on_datagram: impl Fn(Vec<u8>) + Send + 'static,
+) -> std::io::Result<PipeEnd> {
+    let (local, remote) = pipe();
+    let mut to_pipe = remote.try_clone_stream()?;
+    let mut from_pipe = remote;
+    let closer = connection.clone();
+    runtime().spawn(async move {
+        let mut buf = vec![0u8; READ_BUFFER];
+        while let Ok(Some(n)) = recv.read(&mut buf).await {
+            if to_pipe.write_all(&buf[..n]).is_err() {
+                break;
+            }
+        }
+        to_pipe.shutdown_stream();
+    });
+    let (outgoing, mut queue) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    std::thread::Builder::new().name("WebTransport send".into()).spawn(move || {
+        let mut buf = vec![0u8; READ_BUFFER];
+        while let Ok(n @ 1..) = from_pipe.read(&mut buf) {
+            if outgoing.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    })?;
+    runtime().spawn(async move {
+        while let Some(data) = queue.recv().await {
+            if send.write_all(&data).await.is_err() {
+                break;
+            }
+        }
+        let _ = send.finish().await;
+        let _ = tokio::time::timeout(LINGER, closer.closed()).await;
+        closer.close(0u32.into(), b"");
+    });
+    runtime().spawn(async move {
+        while let Ok(datagram) = connection.receive_datagram().await {
+            on_datagram(datagram.payload().to_vec());
+        }
+    });
+    Ok(local)
+}
+
+/// The certificate of a server.
+#[derive(Clone, Debug)]
+pub enum Certificate {
+    /// A self-signed certificate, replaced before it expires. Clients pin it by its hash.
+    SelfSigned,
+    /// PEM files of a certificate chain that a certificate authority signed, and of its private key.
+    Files { certificate: PathBuf, key: PathBuf },
+}
+
+/// Receives the sessions of a [`ServerEndpoint`]. Each session gets a number, which its datagrams carry.
+pub trait SessionHandler: Send + Sync + 'static {
+    fn session(&self, id: u64, session: Session);
+    fn datagram(&self, id: u64, data: Vec<u8>);
+}
+
+async fn make_identity(certificate: &Certificate) -> Result<Identity, String> {
+    match certificate {
+        Certificate::SelfSigned => Identity::self_signed_builder()
+            .subject_alt_names(["localhost"])
+            .from_now_utc()
+            .validity_days(CERTIFICATE_DAYS)
+            .build()
+            .map_err(|e| e.to_string()),
+        Certificate::Files { certificate, key } => Identity::load_pemfiles(certificate, key)
+            .await
+            .map_err(|e| format!("{}: {e}", certificate.display())),
+    }
+}
+
+fn server_config(port: u16, identity: &Identity) -> Result<ServerConfig, String> {
+    Ok(ServerConfig::builder()
+        .with_bind_default(port)
+        .with_identity(identity.clone_identity())
+        .keep_alive_interval(Some(KEEP_ALIVE))
+        .max_idle_timeout(Some(IDLE_TIMEOUT))
+        .map_err(|e| e.to_string())?
+        .build())
+}
+
+/// The hex hash of the certificate of a self-signed identity, `None` for a certificate from files.
+fn pinned_hash(certificate: &Certificate, identity: &Identity) -> Option<String> {
+    match certificate {
+        Certificate::SelfSigned => identity.certificate_chain().as_slice().first().map(|c| hash_to_hex(&c.hash())),
+        Certificate::Files { .. } => None,
+    }
+}
+
+/// Accepts one session from any origin, so that web clients from other sites can connect, and waits for its stream.
+async fn accept_session(incoming: wtransport::endpoint::IncomingSession, id: u64, handler: Arc<dyn SessionHandler>) {
+    let Ok(request) = incoming.await else {
+        return;
+    };
+    let remote = request.remote_address();
+    let Ok(connection) = request.accept().await else {
+        return;
+    };
+    let Ok(Ok((send, recv))) = tokio::time::timeout(STREAM_TIMEOUT, connection.accept_bi()).await else {
+        connection.close(0u32.into(), b"no stream");
+        return;
+    };
+    let datagram_handler = handler.clone();
+    let stream = match bridge(connection.clone(), send, recv, move |data| datagram_handler.datagram(id, data)) {
+        Ok(stream) => stream,
+        Err(e) => {
+            log::warn!(target: "server", "WebTransport session from {remote} failed: {e}");
+            connection.close(0u32.into(), b"");
+            return;
+        }
+    };
+    let datagrams = DatagramLink { connection };
+    handler.session(id, Session { stream, datagrams, remote });
+}
+
+/// The WebTransport side of a server: accepts sessions on the UDP port with the number of the TCP port.
+pub struct ServerEndpoint {
+    endpoint: Arc<Endpoint<Server>>,
+    hash: Arc<Mutex<Option<String>>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl ServerEndpoint {
+    /// Opens UDP `port` on all addresses and hands the sessions to `handler`.
+    pub fn start(port: u16, certificate: Certificate, handler: Arc<dyn SessionHandler>) -> Result<ServerEndpoint, String> {
+        let _guard = runtime().enter();
+        let identity = runtime().block_on(make_identity(&certificate))?;
+        let endpoint = Arc::new(Endpoint::server(server_config(port, &identity)?).map_err(|e| e.to_string())?);
+        let hash = Arc::new(Mutex::new(pinned_hash(&certificate, &identity)));
+        let next_id = Arc::new(AtomicU64::new(1));
+        let accepting = endpoint.clone();
+        let mut tasks = vec![runtime().spawn(async move {
+            loop {
+                let incoming = accepting.accept().await;
+                let id = next_id.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(accept_session(incoming, id, handler.clone()));
+            }
+        })];
+        if matches!(certificate, Certificate::SelfSigned) {
+            let (renewing, hash) = (endpoint.clone(), hash.clone());
+            tasks.push(runtime().spawn(async move {
+                loop {
+                    tokio::time::sleep(CERTIFICATE_RENEWAL).await;
+                    let renewed = make_identity(&certificate).await.and_then(|i| {
+                        renewing.reload_config(server_config(port, &i)?, false).map_err(|e| e.to_string())?;
+                        Ok(i)
+                    });
+                    match renewed {
+                        Ok(i) => *hash.lock().unwrap_or_else(|e| e.into_inner()) = pinned_hash(&certificate, &i),
+                        Err(e) => log::warn!(target: "server", "Renewing the WebTransport certificate failed: {e}"),
+                    }
+                }
+            }));
+        }
+        Ok(ServerEndpoint { endpoint, hash, tasks })
+    }
+
+    /// The hex SHA-256 hash of the current self-signed certificate, `None` for a certificate from files.
+    pub fn certificate_hash(&self) -> Option<String> {
+        self.hash.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// Closes all sessions and waits a moment for them to end, so the next server instance can open the port again.
+impl Drop for ServerEndpoint {
+    fn drop(&mut self) {
+        for t in self.tasks.drain(..) {
+            t.abort();
+        }
+        self.endpoint.close(0u32.into(), b"server closed");
+        let endpoint = self.endpoint.clone();
+        let _ = runtime().block_on(async move { tokio::time::timeout(LINGER, endpoint.wait_idle()).await });
+    }
+}
+
+/// Connects to the server at `host` and `port`, opens the stream and hands received datagrams to `on_datagram`. The
+/// client pins the certificate by `certificate_hash` (hex) or, without one, checks it against the system's certificate
+/// authorities and `host`.
+pub fn connect(
+    host: &str,
+    port: u16,
+    certificate_hash: Option<&str>,
+    timeout: Duration,
+    on_datagram: impl Fn(Vec<u8>) + Send + 'static,
+) -> Result<Session, String> {
+    let builder = ClientConfig::builder().with_bind_default();
+    let builder = match certificate_hash {
+        Some(hex) => {
+            let hash = hash_from_hex(hex).ok_or_else(|| format!("invalid certificate hash {hex}"))?;
+            builder.with_server_certificate_hashes([hash])
+        }
+        None => builder.with_native_certs(),
+    };
+    let config = builder
+        .keep_alive_interval(Some(KEEP_ALIVE))
+        .max_idle_timeout(Some(IDLE_TIMEOUT))
+        .map_err(|e| e.to_string())?
+        .build();
+    let url = if host.contains(':') {
+        format!("https://[{host}]:{port}/")
+    } else {
+        format!("https://{host}:{port}/")
+    };
+    let _guard = runtime().enter();
+    runtime().block_on(async move {
+        let established = async {
+            let endpoint = Endpoint::client(config).map_err(|e| e.to_string())?;
+            let connection = endpoint.connect(&url).await.map_err(|e| e.to_string())?;
+            let (send, recv) = connection
+                .open_bi()
+                .await
+                .map_err(|e| e.to_string())?
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>((connection, send, recv))
+        };
+        let (connection, send, recv) = tokio::time::timeout(timeout, established)
+            .await
+            .map_err(|_| format!("no WebTransport session with {url} within {} s", timeout.as_secs()))??;
+        let remote = connection.remote_address();
+        let stream = bridge(connection.clone(), send, recv, on_datagram).map_err(|e| e.to_string())?;
+        Ok(Session {
+            stream,
+            datagrams: DatagramLink { connection },
+            remote,
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{Sender, channel};
+
+    struct Handler(Mutex<Sender<Session>>, Mutex<Sender<Vec<u8>>>);
+
+    impl SessionHandler for Handler {
+        fn session(&self, _id: u64, session: Session) {
+            let _ = self.0.lock().unwrap().send(session);
+        }
+        fn datagram(&self, _id: u64, data: Vec<u8>) {
+            let _ = self.1.lock().unwrap().send(data);
+        }
+    }
+
+    #[test]
+    fn hashes_round_trip_as_hex() {
+        let hash = Sha256Digest::new([0xab; 32]);
+        assert_eq!(hash_from_hex(&hash_to_hex(&hash)), Some(hash));
+        assert_eq!(hash_from_hex("xyz"), None);
+    }
+
+    #[test]
+    fn a_session_carries_the_stream_and_datagrams() {
+        let (sessions, server_sessions) = channel();
+        let (datagrams, server_datagrams) = channel();
+        let handler = Arc::new(Handler(Mutex::new(sessions), Mutex::new(datagrams)));
+        let endpoint = ServerEndpoint::start(0, Certificate::SelfSigned, handler).unwrap();
+        let port = endpoint.endpoint.local_addr().unwrap().port();
+        let hash = endpoint.certificate_hash().unwrap();
+        let (client_datagrams, received) = channel();
+        let mut client = connect("127.0.0.1", port, Some(&hash), Duration::from_secs(5), move |d| {
+            let _ = client_datagrams.send(d);
+        })
+        .unwrap();
+        client.stream.write_all(b"hello").unwrap();
+        let mut server = server_sessions.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut buf = [0u8; 5];
+        server.stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hello");
+        server.stream.write_all(b"world").unwrap();
+        client.stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"world");
+        assert!(client.datagrams.max_size() > 1000);
+        assert!(client.datagrams.send(vec![1, 2, 3]));
+        assert_eq!(server_datagrams.recv_timeout(Duration::from_secs(5)).unwrap(), [1, 2, 3]);
+        assert!(server.datagrams.send(vec![4]));
+        assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), [4]);
+        client.stream.shutdown_stream();
+        assert_eq!(server.stream.read(&mut buf).unwrap(), 0);
+        let wrong = "00".repeat(32);
+        assert!(connect("127.0.0.1", port, Some(&wrong), Duration::from_secs(5), |_| {}).is_err());
+    }
+}

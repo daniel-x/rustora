@@ -17,11 +17,14 @@ pub mod order_type {
     pub const SYNC_HASH: u8 = 0x65;
     pub const TICK_SCALE: u8 = 0x76;
     pub const DISCONNECT: u8 = 0xBF;
+    /// rustora: a compact batch of the WebTransport protocol on its reliable stream (`compact`). OpenRA has no such
+    /// type, and only WebTransport connections carry it.
+    pub const COMPACT: u8 = 0xC4;
     pub const HANDSHAKE: u8 = 0xFE;
     pub const FIELDS: u8 = 0xFF;
 }
 
-mod fields {
+pub mod fields {
     pub const TARGET: i16 = 0x01;
     pub const EXTRA_ACTORS: i16 = 0x02;
     pub const TARGET_STRING: i16 = 0x04;
@@ -202,15 +205,8 @@ impl RawOrder {
         }
     }
 
-    pub fn serialize(&self) -> Vec<u8> {
-        let mut w = Writer::default();
-        w.u8(self.ty);
-        w.string(&self.order_string);
-        if self.ty == order_type::HANDSHAKE {
-            w.string(self.target_string.as_deref().unwrap_or(""));
-            return w.data;
-        }
-
+    /// The `OrderFields` flags that `serialize` writes: one bit for each field that follows.
+    pub fn field_flags(&self) -> i16 {
         let mut f: i16 = 0;
         if self.subject.is_some() {
             f |= fields::SUBJECT;
@@ -239,7 +235,19 @@ impl RawOrder {
         if matches!(self.target, RawTarget::Cell { .. }) {
             f |= fields::TARGET_IS_CELL;
         }
-        w.i16(f);
+        f
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u8(self.ty);
+        w.string(&self.order_string);
+        if self.ty == order_type::HANDSHAKE {
+            w.string(self.target_string.as_deref().unwrap_or(""));
+            return w.data;
+        }
+
+        w.i16(self.field_flags());
         if let Some(s) = self.subject {
             w.u32(s);
         }

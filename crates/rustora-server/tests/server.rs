@@ -15,12 +15,15 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use rsa::pkcs8::{EncodePublicKey, LineEnding};
 use rsa::{Pkcs1v15Sign, RsaPrivateKey};
+use rustora_core::world_types::CPos;
 use rustora_net::binary::Reader;
+use rustora_net::compact::{self, ClientBatch, Payload, ServerBatch, Tick};
 use rustora_net::handshake::{HandshakeRequest, HandshakeResponse, ORDERS_PROTOCOL};
 use rustora_net::lobby_setup::{BotSetup, InitialLobby, LobbySetup, SlotSetup};
-use rustora_net::order::{RawOrder, order_type};
+use rustora_net::order::{RawOrder, RawTarget, order_type};
 use rustora_net::session::{Client, ClientState, Session};
 use rustora_net::stream::ByteStream;
+use rustora_net::webtransport;
 use rustora_server::mod_info::ServerMod;
 use rustora_server::server::{LocalConnector, Server, ServerSettings, ServerType};
 use sha1::{Digest, Sha1};
@@ -153,6 +156,8 @@ struct TestClient {
     lobby: Session,
     messages: Vec<String>,
     frames: Vec<Frame>,
+    /// The handshake request of the server.
+    request: Option<HandshakeRequest>,
 }
 
 /// Closes the stream, so the server notices at once that the client left.
@@ -213,6 +218,7 @@ impl TestClient {
             lobby: Session::default(),
             messages: Vec::new(),
             frames: Vec::new(),
+            request: None,
         }
     }
 
@@ -261,6 +267,7 @@ impl TestClient {
             "HandshakeRequest" => {
                 let request = HandshakeRequest::deserialize(&text, "test").unwrap();
                 assert_eq!(request.mod_id.as_deref(), Some("ra"));
+                self.request = Some(request.clone());
                 let auth_signature = self
                     .identity
                     .as_ref()
@@ -491,6 +498,120 @@ fn game_start_sends_empty_frames_and_acks_orders() {
     assert_eq!(disconnect.client, 0);
     assert_eq!(disconnect.data[1..5], a_index.to_le_bytes());
     assert_ne!(a_index, b_index);
+}
+
+/// The next server batch among the datagrams of a WebTransport client for which `wanted` holds.
+fn next_batch(datagrams: &Receiver<Vec<u8>>, wanted: impl Fn(&ServerBatch) -> bool) -> ServerBatch {
+    let deadline = Instant::now() + READ_PATIENCE;
+    loop {
+        let data = datagrams
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("a server batch");
+        let batch = ServerBatch::decode(&data).expect("a valid server batch");
+        if wanted(&batch) {
+            return batch;
+        }
+    }
+}
+
+fn empty_tick(frame: i32) -> Tick {
+    Tick {
+        frame,
+        orders: Vec::new(),
+        syncs: Vec::new(),
+    }
+}
+
+/// A WebTransport client in a game with a TCP client. The TCP handshake offers WebTransport and the session's own
+/// handshake does not. The first batch switches the WebTransport client to datagrams after a marker on the stream.
+/// Ticks and frames cross between the two transports and each arrives once, while batches get lost, repeated and
+/// resent.
+#[test]
+fn web_transport_client_plays_with_a_tcp_client_over_datagrams() {
+    let Some(engine) = engine_dir() else { return };
+    let server = start_server(&engine, &[]);
+    let mut a = join(server.port);
+    let offer = a.request.clone().unwrap();
+    assert_eq!(offer.web_transport_port, server.port as i32);
+    assert_eq!(offer.web_transport_protocol, compact::PROTOCOL_VERSION);
+    let hash = offer.web_transport_certificate_hash.unwrap();
+    let (datagram_sender, datagrams) = channel();
+    let session = webtransport::connect("127.0.0.1", server.port, Some(&hash), READ_PATIENCE, move |d| {
+        let _ = datagram_sender.send(d);
+    })
+    .unwrap();
+    let link = session.datagrams;
+    let mut w = TestClient::from_stream(Box::new(session.stream));
+    assert!(w.pump(VERSION, TestClient::joined));
+    assert_eq!(w.request.as_ref().unwrap().web_transport_port, 0);
+
+    w.command("spectate");
+    w.command("state NotReady");
+    let (a_index, w_index) = (a.index, w.index);
+    assert!(a.pump(VERSION, |c| {
+        c.lobby
+            .client_with_index(w_index)
+            .is_some_and(|x| x.is_observer() && x.state == ClientState::NotReady)
+    }));
+    a.command("spectate");
+    a.command("slot_bot Multi0 0 normal");
+    assert!(a.pump(VERSION, |c| c.lobby.client_in_slot("Multi0").is_some()));
+    a.command("state Ready");
+    assert!(a.pump(VERSION, |c| c.got("StartGame") && c.frames.len() >= 6));
+    assert!(w.pump(VERSION, |c| c.got("StartGame") && c.frames.len() >= 6));
+    a.frames.clear();
+
+    let send = |batch: &ClientBatch| assert!(link.send(batch.encode()));
+    send(&ClientBatch {
+        ack_seq: 0,
+        first: true,
+        ticks: vec![empty_tick(1)],
+    });
+    let marker = loop {
+        let f = w.read_frame().expect("the marker");
+        if let Some(batch) = compact::from_stream_packet(&f.data).filter(|_| f.frame == 0) {
+            break ServerBatch::decode(batch).unwrap();
+        }
+    };
+    assert!(marker.entries.is_empty());
+    assert_eq!(next_batch(&datagrams, |b| b.ack_tick == 1).order_latency, 3);
+    assert!(a.pump(VERSION, |c| c.frames.iter().any(|f| f.client == w_index && f.frame == 4)));
+
+    let order = RawOrder {
+        subject: Some(5),
+        target: RawTarget::Cell {
+            cell: CPos::new(3, 4),
+            subcell: 0,
+        },
+        ..RawOrder::new("Move")
+    };
+    a.send_packet(1, &order.serialize());
+    let entry = |b: &ServerBatch| b.entries.iter().find(|e| e.from == a_index && e.frame == 4).cloned();
+    let first = entry(&next_batch(&datagrams, |b| entry(b).is_some())).unwrap();
+    assert_eq!(first.payload, Payload::Orders(vec![order]));
+    let resent = entry(&next_batch(&datagrams, |b| entry(b).is_some())).unwrap();
+    assert_eq!(resent.seq, first.seq);
+
+    let both = ClientBatch {
+        ack_seq: first.seq,
+        first: false,
+        ticks: vec![empty_tick(2), empty_tick(3)],
+    };
+    send(&both);
+    assert!(entry(&next_batch(&datagrams, |b| b.ack_tick == 3)).is_none());
+    send(&ClientBatch {
+        ticks: vec![empty_tick(2)],
+        ..both.clone()
+    });
+    send(&both);
+    send(&ClientBatch {
+        ack_seq: first.seq,
+        first: false,
+        ticks: vec![empty_tick(4)],
+    });
+    assert!(a.pump(VERSION, |c| c.frames.iter().any(|f| f.client == w_index && f.frame == 7)));
+    let frames: Vec<i32> = a.frames.iter().filter(|f| f.client == w_index).map(|f| f.frame).collect();
+    assert_eq!(frames, [4, 5, 6, 7]);
 }
 
 /// The attack of 2026-11-28: a connection that skips the handshake, and then a validated client, send a malformed
