@@ -94,8 +94,8 @@ cargo build --release
 `rustora` opens the main menu like the OpenRA launcher; `rustora <host>:<port>` joins a server. The mod
 data is looked up next to the executable, in `../share/rustora`, in `../Resources` (macOS app bundle), or,
 for a build in a source checkout, in a directory beside the executable's parent directories, which finds
-`data/`; `--engine-dir <dir>` overrides it. Settings, content and maps live in
-the OpenRA support directory, so they are shared with an OpenRA installation, or in a `Support`
+`data/`; `--engine-dir <dir>` overrides it. Settings, content, maps and the key of the OpenRA forum account
+(`player.oraid`) live in the OpenRA support directory, so they are shared with an OpenRA installation, or in a `Support`
 directory next to the mod data if one exists; `--support-dir <dir>` overrides it. The files rustora
 writes for itself, logs, exception reports, replays and saves, go to `rustora` in that directory, for
 example `~/.config/openra/rustora`.

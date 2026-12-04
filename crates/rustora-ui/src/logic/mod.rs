@@ -35,6 +35,7 @@ pub mod installer;
 pub mod lobby;
 pub mod lobby_options;
 pub mod lobby_utils;
+pub mod local_profile;
 pub mod main_menu;
 pub mod map_chooser;
 pub mod map_preview;
@@ -89,6 +90,8 @@ pub struct Services {
     pub music: RefCell<Option<Rc<MusicPlaylist>>>,
     /// The IRC general chat.
     pub general_chat: RefCell<general_chat::GeneralChat>,
+    /// `Game.LocalPlayerProfile`.
+    pub local_profile: std::sync::Arc<rustora_client::local_profile::LocalPlayerProfile>,
 }
 
 /// The function behind `Services::lobby_rules`.
@@ -118,6 +121,10 @@ impl Default for Services {
             mod_audio: Rc::default(),
             music: RefCell::new(None),
             general_chat: RefCell::default(),
+            local_profile: std::sync::Arc::new(rustora_client::local_profile::LocalPlayerProfile::new(
+                std::path::PathBuf::new(),
+                rustora_net::web::PLAYER_PROFILE_URL,
+            )),
         }
     }
 }
@@ -443,6 +450,8 @@ pub fn create(
         "CreditsLogic" => prompts::credits(ui, id, args),
         "RegisteredProfileTooltipLogic" => profile_tooltips::registered(ui, id, args),
         "PlayerProfileBadgesLogic" => profile_tooltips::badges(ui, id, args),
+        "LocalProfileLogic" => local_profile::create(ui, id),
+        "LoadLocalPlayerProfileLogic" => local_profile::load(ui, id),
         "IntroductionPromptLogic" => prompts::introduction(ui, id, args),
         "ScriptErrorLogic" => prompts::script_error(ui, id),
         "DebugLogic" => prompts::debug(ui, id),

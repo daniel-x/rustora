@@ -1,34 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) The rustora authors. Ported from OpenRA, Copyright (c) The OpenRA Developers and Contributors.
 
-//! Port of the client side of `PlayerDatabase` and `PlayerProfile`: the forum profiles of registered players and the
+//! Port of the client side of `PlayerDatabase`: the forum profiles of registered players and the
 //! icons of their badges, downloaded in the background. Unlike OpenRA, the results stay cached for the session.
 
 use rustora_core::hash::HashMap;
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
-use rustora_core::miniyaml::{MiniYaml, MiniYamlNode};
+pub use rustora_client::player_profile::{PlayerBadge, PlayerProfile, parse_profile};
 
 /// `PlayerDatabase.IconSize`.
 pub const ICON_SIZE: i32 = 24;
-
-/// `PlayerBadge`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PlayerBadge {
-    pub label: String,
-    pub icon: Option<String>,
-    pub icon2x: Option<String>,
-    pub icon3x: Option<String>,
-}
-
-/// `PlayerProfile`, the fields that the client shows.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PlayerProfile {
-    pub profile_name: String,
-    pub profile_rank: String,
-    pub badges: Vec<PlayerBadge>,
-}
 
 /// A download in the background: `None` while it runs, then the body or `None` on failure.
 type Download = Arc<Mutex<Option<Option<Vec<u8>>>>>;
@@ -55,38 +38,6 @@ struct Database {
 
 thread_local! {
     static DATABASE: RefCell<Database> = RefCell::default();
-}
-
-fn value(yaml: &MiniYaml, key: &str) -> Option<String> {
-    yaml.nodes.iter().find(|n| n.key == key).and_then(|n| n.value.value.clone())
-}
-
-/// `PlayerDatabase.LoadBadge`: a badge needs a label.
-fn load_badge(yaml: &MiniYaml) -> Option<PlayerBadge> {
-    Some(PlayerBadge {
-        label: value(yaml, "Label")?,
-        icon: value(yaml, "Icon24"),
-        icon2x: value(yaml, "Icon48"),
-        icon3x: value(yaml, "Icon72"),
-    })
-}
-
-/// Parses the response of the profile request: a `Player` node.
-pub fn parse_profile(text: &str) -> Option<PlayerProfile> {
-    let nodes: Vec<MiniYamlNode> = MiniYaml::from_str(text, "profile", true).ok()?;
-    let player = nodes.into_iter().next().filter(|n| n.key == "Player")?;
-    let badges = player
-        .value
-        .nodes
-        .iter()
-        .find(|n| n.key == "Badges")
-        .map(|b| b.value.nodes.iter().filter_map(|n| load_badge(&n.value)).collect())
-        .unwrap_or_default();
-    Some(PlayerProfile {
-        profile_name: value(&player.value, "ProfileName").unwrap_or_default(),
-        profile_rank: value(&player.value, "ProfileRank").unwrap_or_else(|| "Registered Player".to_string()),
-        badges,
-    })
 }
 
 /// The profile of a fingerprint: `None` while it loads, then the profile or `None` when loading failed.
@@ -118,20 +69,4 @@ pub fn icon(badge: &PlayerBadge, ui_scale: f32) -> Option<(String, Vec<u8>)> {
             .clone()
     });
     finished(&download)?.map(|data| (url, data))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_a_profile_with_badges() {
-        let text = "Player:\n\tFingerprint: abc\n\tProfileID: 7\n\tProfileName: someone\n\tProfileRank: Moderator\n\tBadges:\n\t\tBadge@0:\n\t\t\tLabel: Supporter\n\t\t\tIcon24: https://x/24.png\n\t\t\tIcon48: https://x/48.png\n\t\tBadge@1:\n\t\t\tIcon24: https://x/no-label.png\n";
-        let profile = parse_profile(text).expect("profile");
-        assert_eq!(profile.profile_name, "someone");
-        assert_eq!(profile.profile_rank, "Moderator");
-        assert_eq!(profile.badges.len(), 1);
-        assert_eq!(profile.badges[0].icon2x.as_deref(), Some("https://x/48.png"));
-        assert_eq!(parse_profile("Error: unknown\n"), None);
-    }
 }

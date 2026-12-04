@@ -1066,6 +1066,9 @@ impl Server {
             c.capture = None;
             log::info!(target: "server", "Client {player_index}: Accepted connection from {}.", c.origin);
         }
+        if let Some(fingerprint) = self.lobby.clients.last().and_then(|c| c.fingerprint.as_deref()) {
+            log::info!(target: "server", "Client {player_index}: Player fingerprint is {fingerprint}.");
+        }
         let join_cooldown = self.settings.flood_limit_join_cooldown;
         if !is_admin && join_cooldown > 0 {
             self.disable_chat_ui(player_index, join_cooldown);

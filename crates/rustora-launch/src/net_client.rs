@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustora_client::game_information::GameInformation;
+use rustora_client::local_profile::LocalPlayerProfile;
 use rustora_client::replay::ReplayRecorder;
 use rustora_core::fieldloader::Color;
 use rustora_core::miniyaml::MiniYaml;
@@ -559,6 +560,8 @@ pub struct JoinOptions {
     pub load_game: Option<String>,
     /// The mod of the game, `ra` by default.
     pub mod_id: String,
+    /// `Game.LocalPlayerProfile`, which identifies the player to the server. Without it the player is anonymous.
+    pub local_profile: Option<Arc<LocalPlayerProfile>>,
 }
 
 impl Default for JoinOptions {
@@ -571,6 +574,7 @@ impl Default for JoinOptions {
             wait_clients: 1,
             load_game: None,
             mod_id: "ra".to_string(),
+            local_profile: None,
         }
     }
 }
@@ -641,13 +645,21 @@ impl LobbyScript<'_> {
 
 /// `UnitOrders.ProcessOrder` for `HandshakeRequest`.
 pub fn handshake_response(md: &ModData, request: &str, options: &JoinOptions) -> Result<RawOrder, String> {
-    HandshakeRequest::deserialize(request, "HandshakeRequest").map_err(|e| e.to_string())?;
+    let request = HandshakeRequest::deserialize(request, "HandshakeRequest").map_err(|e| e.to_string())?;
     let color = options.color;
+    let profile = options.local_profile.as_deref();
+    let fingerprint = profile.and_then(LocalPlayerProfile::fingerprint);
+    let auth_signature = match (&request.auth_token, profile) {
+        (Some(token), Some(profile)) if fingerprint.is_some() => profile.sign(token),
+        _ => None,
+    };
     let response = HandshakeResponse {
         mod_id: Some(md.manifest.id.clone()),
         version: Some(md.manifest.metadata.version.clone()),
         password: Some(options.password.clone()),
         orders_protocol: ORDERS_PROTOCOL,
+        fingerprint,
+        auth_signature,
         client: Client {
             name: Some(options.name.clone()),
             preferred_color: color,
@@ -656,7 +668,6 @@ pub fn handshake_response(md: &ModData, request: &str, options: &JoinOptions) ->
             state: ClientState::Invalid,
             ..Default::default()
         },
-        ..Default::default()
     };
     Ok(RawOrder {
         is_immediate: true,

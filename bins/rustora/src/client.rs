@@ -13,6 +13,7 @@ use rustora_audio::MixerDevice;
 use rustora_client::game_information::ReplayMetadata;
 use rustora_client::installer::ModContent;
 use rustora_client::lag_monitor::{LagCause, LagDisplay, LagMonitor, LagReport, wait_causes};
+use rustora_client::local_profile::LocalPlayerProfile;
 use rustora_client::map_cache::MapCache;
 use rustora_client::replay::Replay;
 use rustora_client::settings::{Settings, WorldViewport};
@@ -965,6 +966,10 @@ impl Client {
         let sound = open_sound(&mod_data, &settings);
         let mod_audio = load_mod_audio(&mod_data);
         sound.load_music_files(&mod_audio);
+        let local_profile = std::sync::Arc::new(LocalPlayerProfile::new(
+            Path::new(support).join(&settings.game.auth_profile),
+            rustora_net::web::PLAYER_PROFILE_URL,
+        ));
         let services = Services {
             mod_id: mod_data.manifest.id.clone(),
             mod_version: mod_data.manifest.metadata.version.clone(),
@@ -988,8 +993,15 @@ impl Client {
             mod_audio,
             music: RefCell::new(None),
             general_chat: RefCell::default(),
+            local_profile,
         };
-        let net = NetClient::new(engine, support, &mod_data.manifest.id, services.net.clone());
+        let net = NetClient::new(
+            engine,
+            support,
+            &mod_data.manifest.id,
+            services.net.clone(),
+            services.local_profile.clone(),
+        );
         let services = Rc::new(services);
         let pause_shellmap = services.settings.borrow().game.pause_shellmap;
         let ui_scroll_speed = services.settings.borrow().game.ui_scroll_speed;

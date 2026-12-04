@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use crate::single_player::{SinglePlayerHost, StartedServer};
 use chrono::Timelike;
 use rustora_client::game_information::timestamped_filename;
+use rustora_client::local_profile::LocalPlayerProfile;
 use rustora_client::map_cache::MapCache;
 use rustora_client::skirmish_file;
 use rustora_core::fieldloader::Color;
@@ -226,6 +227,8 @@ pub struct NetClient {
     game_save_frames: Option<(i32, i32)>,
     /// When `pump` last ran with a connection, to log gaps.
     last_pump: Option<Instant>,
+    /// `Game.LocalPlayerProfile`, which signs the handshake.
+    local_profile: Arc<LocalPlayerProfile>,
 }
 
 /// Ends the servers with the client, so the single player server thread can end too.
@@ -238,7 +241,7 @@ impl Drop for NetClient {
 
 impl NetClient {
     /// Also starts the single player server thread, which loads the mod `mod_id` in the background.
-    pub fn new(engine: &Path, support: &str, mod_id: &str, net: Net) -> NetClient {
+    pub fn new(engine: &Path, support: &str, mod_id: &str, net: Net, local_profile: Arc<LocalPlayerProfile>) -> NetClient {
         NetClient {
             engine: engine.to_path_buf(),
             support: support.to_string(),
@@ -255,6 +258,7 @@ impl NetClient {
             setup_orders: Vec::new(),
             game_save_frames: None,
             last_pump: None,
+            local_profile,
         }
     }
 
@@ -497,7 +501,18 @@ impl NetClient {
                 for order in &orders.orders {
                     lobby_changed |= LOBBY_SYNC_ORDERS.contains(&order.order_string.as_str());
                     let mut net = self.net.borrow_mut();
-                    match process_order(mod_data, messages, connection, &mut net, client_id, order, run_time, name, color) {
+                    match process_order(
+                        mod_data,
+                        messages,
+                        connection,
+                        &mut net,
+                        client_id,
+                        order,
+                        run_time,
+                        name,
+                        color,
+                        &self.local_profile,
+                    ) {
                         Ok(true) => {
                             started = true;
                             self.game_save_frames = rustora_launch::net_client::parse_game_save_frames(order);
@@ -695,6 +710,7 @@ fn process_order(
     run_time: i64,
     name: &str,
     color: Color,
+    local_profile: &Arc<LocalPlayerProfile>,
 ) -> Result<bool, String> {
     if client_id == 0 {
         match order.order_string.as_str() {
@@ -703,6 +719,7 @@ fn process_order(
                     name: name.to_string(),
                     color,
                     password: net.password.clone(),
+                    local_profile: Some(local_profile.clone()),
                     ..Default::default()
                 };
                 let text = order.target_string.as_deref().unwrap_or("");

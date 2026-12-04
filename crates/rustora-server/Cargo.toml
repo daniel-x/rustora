@@ -23,6 +23,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 rand = "0.8"
+rustora-client = { path = "../rustora-client" }
 
 [lints]
 workspace = true

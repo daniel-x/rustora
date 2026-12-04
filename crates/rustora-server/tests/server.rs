@@ -13,8 +13,9 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use rsa::pkcs8::{EncodePublicKey, LineEnding};
-use rsa::{Pkcs1v15Sign, RsaPrivateKey};
+use rsa::RsaPrivateKey;
+use rsa::traits::PublicKeyParts;
+use rustora_client::crypto_util;
 use rustora_core::world_types::CPos;
 use rustora_net::binary::Reader;
 use rustora_net::compact::{self, ClientBatch, Payload, ServerBatch, Tick};
@@ -26,7 +27,6 @@ use rustora_net::stream::ByteStream;
 use rustora_net::webtransport;
 use rustora_server::mod_info::ServerMod;
 use rustora_server::server::{LocalConnector, Server, ServerSettings, ServerType};
-use sha1::{Digest, Sha1};
 
 const MAP: &str = "ore-lord.oramap";
 
@@ -314,8 +314,7 @@ impl TestClient {
 const VERSION: &str = "release-20250330";
 
 fn sign(key: &RsaPrivateKey, data: &str) -> String {
-    let hash = Sha1::digest(data.as_bytes());
-    base64::engine::general_purpose::STANDARD.encode(key.sign(Pkcs1v15Sign::new::<Sha1>(), &hash).unwrap())
+    crypto_util::sign(key, data).unwrap()
 }
 
 /// A web server for one kind of answer; returns its URL and the requests as `first line` and body.
@@ -358,14 +357,18 @@ fn start_http_stub(answer: String) -> (String, std::sync::mpsc::Receiver<(String
     (url, requests)
 }
 
-/// A key and the answer of the player database for it.
+/// A key and the answer of the player database for it. The client code encodes the key like OpenRA, as the forum
+/// stores it.
 fn identity() -> (Identity, String) {
-    let key = RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap();
-    let pem = key.to_public_key().to_public_key_pem(LineEnding::LF).unwrap();
+    let key = crypto_util::generate_key(1024).unwrap();
+    let (modulus, exponent) = (key.n().to_bytes_be(), key.e().to_bytes_be());
+    let pem = crypto_util::encode_pem_public_key(&modulus, &exponent);
+    let fingerprint = crypto_util::public_key_fingerprint(&modulus, &exponent);
     let public_key = base64::engine::general_purpose::STANDARD.encode(pem);
-    let yaml =
-        format!("Player:\n\tFingerprint: abc\n\tPublicKey: {public_key}\n\tKeyRevoked: False\n\tProfileID: 42\n\tProfileName: Tester\n");
-    (("abc".to_string(), key), yaml)
+    let yaml = format!(
+        "Player:\n\tFingerprint: {fingerprint}\n\tPublicKey: {public_key}\n\tKeyRevoked: False\n\tProfileID: 42\n\tProfileName: Tester\n"
+    );
+    ((fingerprint, key), yaml)
 }
 
 fn join(port: u16) -> TestClient {
@@ -897,10 +900,10 @@ fn valid_signature_sets_the_fingerprint() {
     let server = start_server(&engine, &["--player-profile-url", &url, "--require-authentication"]);
     let port = server.port;
     let mut c = TestClient::connect(port);
-    c.identity = Some((fingerprint, key));
+    c.identity = Some((fingerprint.clone(), key));
     assert!(c.pump(VERSION, TestClient::joined));
-    assert_eq!(c.lobby.client_with_index(c.index).unwrap().fingerprint.as_deref(), Some("abc"));
-    assert!(requests.recv().unwrap().0.starts_with("GET /abc "));
+    assert_eq!(c.lobby.client_with_index(c.index).unwrap().fingerprint.as_ref(), Some(&fingerprint));
+    assert!(requests.recv().unwrap().0.starts_with(&format!("GET /{fingerprint} ")));
 }
 
 #[test]

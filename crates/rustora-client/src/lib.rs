@@ -5,11 +5,14 @@
 //! information they carry. The server never reads them.
 
 pub mod cab;
+pub mod crypto_util;
 pub mod game_information;
 pub mod installer;
 pub mod irc_games;
 pub mod lag_monitor;
+pub mod local_profile;
 pub mod map_cache;
+pub mod player_profile;
 pub mod replay;
 pub mod settings;
 pub mod skirmish_file;
