@@ -743,7 +743,9 @@ impl Server {
                     .conns
                     .iter()
                     .find(|c| c.datagrams.as_ref().is_some_and(|d| d.session == session));
-                if let Some(player_index) = player.map(|c| c.player_index) {
+                if let Some(c) = player {
+                    c.record_response(received_ms);
+                    let player_index = c.player_index;
                     self.receive_datagram(player_index, &data, received_ms);
                 }
             }

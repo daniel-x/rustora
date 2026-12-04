@@ -203,6 +203,11 @@ impl Connection {
         run_time(start).saturating_sub(self.last_received.load(Ordering::Relaxed))
     }
 
+    /// Counts a datagram from the client that arrived at `received_ms` as a response, like data on the stream.
+    pub fn record_response(&self, received_ms: u64) {
+        self.last_received.fetch_max(received_ms, Ordering::Relaxed);
+    }
+
     /// Closes the socket after the queued data is sent.
     pub fn dispose(&mut self) {
         self.send = None;
@@ -299,5 +304,37 @@ fn read_loop(
                 received_ms,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A WebTransport client answers the pings with datagrams and may send nothing on the stream for minutes, in the
+    /// lobby and in a game. Its datagrams count as responses, but never move the last response back.
+    #[test]
+    fn datagrams_count_as_responses() {
+        let start = Instant::now();
+        let (socket, _client) = rustora_net::stream::pipe();
+        let (events, _events) = channel();
+        let c = Connection::new(
+            1,
+            String::new(),
+            Box::new(socket),
+            ClientOrigin::InProcess,
+            events,
+            start,
+            true,
+            false,
+        )
+        .unwrap();
+        c.last_received.store(0, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(c.time_since_last_response(start) >= 50);
+        c.record_response(run_time(start));
+        assert!(c.time_since_last_response(start) < 50);
+        c.record_response(0);
+        assert!(c.time_since_last_response(start) < 50);
     }
 }
