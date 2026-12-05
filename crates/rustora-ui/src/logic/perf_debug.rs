@@ -24,13 +24,9 @@ use crate::widgets::{TextAlign, TextVAlign};
 const PROFILE_INTERVAL: Duration = Duration::from_secs(1);
 /// The parts of the tick profile that the text shows.
 const PROFILE_TOP: usize = 5;
-/// Where the text goes: at the top left, the place of the lag display of rustora, which it replaces.
-const TEXT_BOUNDS: Rect = Rect {
-    x: 10,
-    y: 70,
-    w: 640,
-    h: 0,
-};
+/// The left edge and the width of the text.
+const TEXT_X: i32 = 10;
+const TEXT_WIDTH: i32 = 640;
 
 /// `LoadIngamePerfLogic`.
 pub fn load_ingame_perf(ui: &mut Ui, widget: WidgetId) -> Rc<RefCell<dyn ChromeLogic>> {
@@ -40,10 +36,12 @@ pub fn load_ingame_perf(ui: &mut Ui, widget: WidgetId) -> Rc<RefCell<dyn ChromeL
 }
 
 /// `PerfDebugLogic`: the frame rate is the rolling average over the frames of the last second. Unlike in OpenRA, the
-/// text is left aligned at the top left, so that it does not move when its lines change their length.
+/// text is left aligned at the left edge, so that it does not move when its lines change their length. Its lines
+/// without the lag table are always the same ones, centered vertically in the window, and the lag table follows below.
 struct PerfDebug {
     services: Rc<Services>,
     text: Rc<RefCell<String>>,
+    widget: WidgetId,
     start: Instant,
     timings: VecDeque<(u64, Duration)>,
     /// The parts of the tick profile in milliseconds per tick, the longest first, and when they were summed up.
@@ -89,7 +87,8 @@ impl PerfDebug {
         }
     }
 
-    fn compose(&mut self) -> String {
+    /// The lines of the text without the lag table, always the same ones, and the lines of the lag table.
+    fn compose(&mut self) -> (Vec<String>, Vec<String>) {
         let fps = self.fps();
         self.update_profile();
         let samples = self.services.settings.borrow().debug.samples.max(1) as usize;
@@ -120,20 +119,21 @@ impl PerfDebug {
                 (ticks.average_ms - ticks.world_ms).max(0.0)
             ),
         ];
-        if !self.profile.is_empty() {
-            let parts: Vec<String> = self
-                .profile
-                .iter()
-                .map(|(part, ms)| format!("{} {ms:.1}", part_name(*part)))
-                .collect();
-            lines.push(format!("World: {} ms", parts.join(", ")));
-        }
-        if let Some((tick, ms)) = ticks.slowest {
-            lines.push(format!(
-                "Slowest tick in {} s: {tick} @ {ms:.1} ms",
-                perf_stats::SLOWEST_WINDOW.as_secs()
-            ));
-        }
+        let parts: Vec<String> = self
+            .profile
+            .iter()
+            .map(|(part, ms)| format!("{} {ms:.1}", part_name(*part)))
+            .collect();
+        lines.push(if parts.is_empty() {
+            "World:".to_string()
+        } else {
+            format!("World: {} ms", parts.join(", "))
+        });
+        let window = perf_stats::SLOWEST_WINDOW.as_secs();
+        lines.push(match ticks.slowest {
+            Some((tick, ms)) => format!("Slowest tick in {window} s: {tick} @ {ms:.1} ms"),
+            None => format!("Slowest tick in {window} s:"),
+        });
         lines.extend([
             format!(
                 "Render {} @ {:.1} ms",
@@ -144,19 +144,34 @@ impl PerfDebug {
             format!("Viewport Size: {} x {} / 1", viewport.0, viewport.1),
             format!("WFB Size: {wfb}"),
         ]);
-        lines.extend(perf_stats::lag_lines());
-        lines.join("\n")
+        (lines, perf_stats::lag_lines())
+    }
+
+    /// Puts the text at the left edge, so that its first `fixed` lines are centered vertically in the window.
+    fn place(&self, ui: &mut Ui, fixed: usize) {
+        let font = ui.label(self.widget).font.clone();
+        let height = fixed as i32 * ui.measure(&font, "").1;
+        let top = (ui.resolution.1 - height) / 2;
+        ui.node_mut(self.widget).bounds = Rect {
+            x: TEXT_X,
+            y: top.max(0),
+            w: TEXT_WIDTH,
+            h: 0,
+        };
     }
 }
 
 impl ChromeLogic for PerfDebug {
-    fn tick(&mut self, _ui: &mut Ui) {
+    fn tick(&mut self, ui: &mut Ui) {
         let enabled = self.services.settings.borrow().debug.perf_text;
         if let Some(ingame) = self.services.ingame.borrow().as_ref() {
             ingame.world.tick_profile.set_enabled(enabled);
         }
         if enabled {
-            *self.text.borrow_mut() = self.compose();
+            let (mut lines, lag) = self.compose();
+            self.place(ui, lines.len());
+            lines.extend(lag);
+            *self.text.borrow_mut() = lines.join("\n");
         }
     }
 }
@@ -178,11 +193,11 @@ pub fn perf_debug(ui: &mut Ui, widget: WidgetId) -> Rc<RefCell<dyn ChromeLogic>>
         label.align = TextAlign::Left;
         label.valign = TextVAlign::Top;
     }
-    ui.node_mut(text_widget).bounds = TEXT_BOUNDS;
     let now = Instant::now();
     cell(PerfDebug {
         services: services(ui),
         text,
+        widget: text_widget,
         start: now,
         timings: VecDeque::from([(perf::render_frame(), Duration::ZERO)]),
         profile: Vec::new(),
@@ -231,5 +246,52 @@ fn part_name(part: TickPart) -> String {
         TickPart::Activity(name) => format!("{} (activity)", short_type_name(name)),
         TickPart::Trait(name) => short_type_name(name).to_string(),
         TickPart::Effects => "effects".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use rustora_fs::ReadFs;
+
+    use crate::assets::Assets;
+    use crate::loader::WidgetLoader;
+    use crate::widget::{Ui, WidgetArgs};
+
+    struct Chrome(Vec<u8>);
+
+    impl ReadFs for Chrome {
+        fn try_open(&self, filename: &str) -> Option<Vec<u8>> {
+            (filename == "ingame-perf.yaml").then(|| self.0.clone())
+        }
+
+        fn exists(&self, filename: &str) -> bool {
+            filename == "ingame-perf.yaml"
+        }
+    }
+
+    #[test]
+    fn text_has_fixed_lines_centered_vertically() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/mods/common/chrome/ingame-perf.yaml");
+        let fs: Rc<dyn ReadFs> = Rc::new(Chrome(std::fs::read(path).expect("ingame-perf.yaml")));
+        let loader = WidgetLoader::new(&["ingame-perf.yaml".to_string()], &*fs).expect("layouts");
+        let services = Rc::new(crate::logic::Services::default());
+        services.settings.borrow_mut().debug.perf_text = true;
+        let mut ui = Ui::new(Rc::new(RefCell::new(Assets::empty(fs))), Rc::new(loader), (800, 600), services);
+        let root = ui.root;
+        let widgets = ui.load_widget("PERF_WIDGETS", Some(root), &WidgetArgs::default());
+        ui.tick();
+        let label = ui.child(widgets, "PERF_TEXT");
+        let text = ui.label(label).get_text.clone().expect("text")();
+        let lines: Vec<&str> = text.split('\n').collect();
+        assert_eq!(lines.len(), 10, "{text}");
+        assert_eq!(lines[4], "World:");
+        assert_eq!(lines[5], "Slowest tick in 5 s:");
+        let font = ui.label(label).font.clone();
+        let line_height = ui.measure(&font, "").1;
+        let bounds = ui.node(label).bounds;
+        assert_eq!((bounds.x, bounds.y), (10, (600 - 10 * line_height) / 2));
     }
 }
