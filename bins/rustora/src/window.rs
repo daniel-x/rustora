@@ -58,6 +58,18 @@ fn request_activation_token(_window: &Window) -> Option<AsyncRequestSerial> {
 struct Gpu {
     window: Arc<Window>,
     surface: Surface,
+    /// The surface offers a present mode without vertical sync.
+    vsync_optional: bool,
+}
+
+/// The present mode with or without vertical sync. With it, the presents wait like OpenRA's swap interval 1; without
+/// it, wgpu takes `Immediate`, else `Mailbox`, else `Fifo`.
+fn present_mode(vsync: bool) -> wgpu::PresentMode {
+    if vsync {
+        wgpu::PresentMode::Fifo
+    } else {
+        wgpu::PresentMode::AutoNoVsync
+    }
 }
 
 /// The channels to the simulation thread and its handle.
@@ -234,14 +246,17 @@ impl App {
             .expect("surface config");
         let caps = surface.get_capabilities(&adapter);
         config.format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(config.format);
-        if self.no_vsync {
-            config.present_mode = wgpu::PresentMode::AutoNoVsync;
-        }
+        config.present_mode = present_mode(!self.no_vsync);
+        let vsync_optional = caps
+            .present_modes
+            .iter()
+            .any(|m| matches!(m, wgpu::PresentMode::Immediate | wgpu::PresentMode::Mailbox));
         surface.configure(&device, &config);
         let backend = GpuBackend::new(device, queue, config.format);
         Gpu {
             window,
             surface: Surface { surface, config, backend },
+            vsync_optional,
         }
     }
 
@@ -257,6 +272,7 @@ impl App {
             window_size: (gpu.surface.config.width, gpu.surface.config.height),
             scale_factor: gpu.window.scale_factor(),
             vsync: !self.no_vsync,
+            vsync_optional: gpu.vsync_optional,
             refresh_hz: gpu
                 .window
                 .current_monitor()
@@ -281,6 +297,17 @@ impl App {
         self.send(ToSim::Presented(report));
     }
 
+    /// `Renderer.SetVSyncEnabled`: configures the surface anew when the present mode changes.
+    fn set_vsync(&mut self, on: bool) {
+        let Some(gpu) = self.gpu.as_mut() else { return };
+        let s = &mut gpu.surface;
+        let mode = present_mode(on && !self.no_vsync);
+        if s.config.present_mode != mode {
+            s.config.present_mode = mode;
+            s.surface.configure(&s.backend.device, &s.config);
+        }
+    }
+
     /// Takes the messages of the simulation thread.
     fn receive(&mut self, el: &ActiveEventLoop) {
         let Some(sim) = &self.sim else { return };
@@ -289,6 +316,7 @@ impl App {
             match message {
                 ToMain::Cursor(change) => self.change_cursor(el, change),
                 ToMain::OpenUrl(url) => self.open_link(url),
+                ToMain::VSync(on) => self.set_vsync(on),
                 ToMain::Quit => el.exit(),
             }
         }

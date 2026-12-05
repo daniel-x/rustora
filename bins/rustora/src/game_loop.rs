@@ -78,6 +78,8 @@ pub enum ToMain {
     Cursor(CursorChange),
     /// A link to open in the browser.
     OpenUrl(String),
+    /// The presents wait for the vertical sync of the display, or not: `Renderer.SetVSyncEnabled`.
+    VSync(bool),
     /// The client quits.
     Quit,
 }
@@ -141,8 +143,10 @@ pub struct Start {
     pub window_size: (u32, u32),
     /// The scale factor of the window system for the window.
     pub scale_factor: f64,
-    /// The presents wait for the vertical sync of the display.
+    /// The presents may wait for the vertical sync of the display; false for the benchmark, which runs without it.
     pub vsync: bool,
+    /// The surface offers a present mode without vertical sync, so turning it off has an effect.
+    pub vsync_optional: bool,
     /// The refresh rate of the display of the window, if known.
     pub refresh_hz: Option<f64>,
     pub args: Vec<String>,
@@ -186,7 +190,11 @@ struct GameLoop {
     link: MainLink,
     window_size: (u32, u32),
     scale_factor: f64,
-    vsync: bool,
+    /// The presents may wait for the vertical sync, see [`Start::vsync`].
+    vsync_allowed: bool,
+    vsync_optional: bool,
+    /// The vertical sync that the main thread was told to apply.
+    vsync_sent: Option<bool>,
     refresh_hz: Option<f64>,
     /// The mod whose cursor images the main thread has.
     cursor_mod: String,
@@ -251,7 +259,9 @@ impl GameLoop {
             link,
             window_size: start.window_size,
             scale_factor: start.scale_factor,
-            vsync: start.vsync,
+            vsync_allowed: start.vsync,
+            vsync_optional: start.vsync_optional,
+            vsync_sent: None,
             refresh_hz: start.refresh_hz,
             cursor_mod,
             cursor_scale: 1,
@@ -594,6 +604,17 @@ impl GameLoop {
         false
     }
 
+    /// Tells the main thread the `Graphics.VSync` setting when it changed, like `Renderer.SetVSyncEnabled`. Returns
+    /// whether the presents wait for the vertical sync.
+    fn apply_vsync(&mut self) -> bool {
+        let wanted = self.vsync_allowed && self.client.vsync_setting();
+        if self.vsync_sent != Some(wanted) {
+            self.vsync_sent = Some(wanted);
+            self.link.send(ToMain::VSync(wanted));
+        }
+        wanted || !self.vsync_optional
+    }
+
     /// One pass of `Game.Loop`: at most one logic tick and at most one frame, when they are due. A tick waits while
     /// a frame waits to get into the queue. While the window is hidden, the logic runs on without frames.
     fn pass(&mut self) {
@@ -603,7 +624,8 @@ impl GameLoop {
         let logic_interval = Duration::from_millis(self.client.logic_interval() as u64);
         let render_interval = Duration::from_millis(self.client.render_interval() as u64);
         let frame_skip = self.client.frame_skip();
-        rustora_ui::perf_stats::set_frame_target(Some(self.client.frame_target(self.vsync, self.refresh_hz)));
+        let vsync = self.apply_vsync();
+        rustora_ui::perf_stats::set_frame_target(Some(self.client.frame_target(vsync, self.refresh_hz)));
         let now = Instant::now();
         if now.saturating_duration_since(self.next_logic) > MAX_LOGIC_BEHIND {
             self.next_logic = now;

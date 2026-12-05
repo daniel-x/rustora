@@ -1294,6 +1294,11 @@ impl Client {
         if to_game_fps { self.logic_interval() } else { 1000 / max_framerate }
     }
 
+    /// The `Graphics.VSync` setting.
+    pub fn vsync_setting(&self) -> bool {
+        self.services.settings.borrow().graphics.vsync
+    }
+
     /// The frame rate that the client aims at: the tick rate with `CapFramerateToGameFps`, else the lower of
     /// `MaxFramerate` with `CapFramerate` and the refresh rate `refresh_hz` of the display with `vsync`.
     pub fn frame_target(&self, vsync: bool, refresh_hz: Option<f64>) -> rustora_ui::perf_stats::Target {
