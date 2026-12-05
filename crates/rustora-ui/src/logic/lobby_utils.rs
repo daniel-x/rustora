@@ -283,36 +283,97 @@ pub fn insufficient_enabled_spawn_points(map: &MapPreview, lobby: &Session) -> b
     available < lobby.clients.iter().filter(|c| !c.is_observer()).count()
 }
 
-fn latency_color(client: Option<&Client>) -> Color {
-    match client.map(|c| c.connection_quality) {
-        Some(ConnectionQuality::Good) => Color::from_argb(255, 50, 205, 50),
-        Some(ConnectionQuality::Moderate) => Color::from_argb(255, 255, 165, 0),
-        Some(ConnectionQuality::Poor) => Color::from_argb(255, 255, 0, 0),
-        _ => Color::from_argb(255, 128, 128, 128),
-    }
+/// The latency state of a client as the lobby shows it, read anew from the net state each frame.
+#[derive(Clone)]
+struct LiveLatency {
+    net: Net,
+    index: i32,
+    /// The connection quality of the client when the widget was set up, for a client the session lacks.
+    fallback: Option<ConnectionQuality>,
 }
 
-fn latency_description(client: Option<&Client>) -> &'static str {
-    match client.map(|c| c.connection_quality) {
-        Some(ConnectionQuality::Good) => "Good",
-        Some(ConnectionQuality::Moderate) => "Moderate",
-        Some(ConnectionQuality::Poor) => "Poor",
-        _ => "Unknown",
-    }
-}
-
-/// `SetupLatencyWidget`.
-pub fn setup_latency_widget(ui: &mut Ui, parent: WidgetId, client: Option<&Client>) {
-    let visible = client.is_some_and(|c| !c.is_bot());
-    if let Some(block) = ui.find(parent, "LATENCY") {
-        ui.set_visible_fn(block, move || visible);
-        if visible {
-            let color = latency_color(client);
-            let widget = ui.child(block, "LATENCY_COLOR");
-            ui.get::<ColorBlockWidget>(widget).get_color = Some(Rc::new(move || color));
+impl LiveLatency {
+    fn new(net: &Net, client: Option<&Client>) -> LiveLatency {
+        LiveLatency {
+            net: net.clone(),
+            index: client.map_or(-1, |c| c.index),
+            fallback: client.map(|c| c.connection_quality),
         }
     }
+
+    fn quality(&self) -> Option<ConnectionQuality> {
+        let net = self.net.borrow();
+        net.session
+            .client_with_index(self.index)
+            .map(|c| c.connection_quality)
+            .or(self.fallback)
+    }
+
+    /// The average ping round trip in milliseconds, from a rustora server only.
+    fn milliseconds(&self) -> Option<i32> {
+        self.net.borrow().latencies.get(&self.index).copied()
+    }
+
+    /// `LatencyColor`.
+    fn color(&self) -> Color {
+        match self.quality() {
+            Some(ConnectionQuality::Good) => Color::from_argb(255, 50, 205, 50),
+            Some(ConnectionQuality::Moderate) => Color::from_argb(255, 255, 165, 0),
+            Some(ConnectionQuality::Poor) => Color::from_argb(255, 255, 0, 0),
+            None => Color::from_argb(255, 128, 128, 128),
+        }
+    }
+
+    /// `LatencyDescription`, or the latency in milliseconds when it is known.
+    fn description(&self) -> String {
+        if let Some(ms) = self.milliseconds() {
+            return format!("{ms} ms");
+        }
+        self.quality().map_or("Unknown", ConnectionQuality::name).to_string()
+    }
+
+    /// The latency in milliseconds for the narrow space of the lobby row, at most "999+".
+    fn short_text(&self) -> String {
+        self.milliseconds()
+            .map_or_else(String::new, |ms| if ms > 999 { "999+".to_string() } else { ms.to_string() })
+    }
+}
+
+/// `SetupLatencyWidget`. When a rustora server sends the latency of the client, the row shows it in milliseconds in
+/// the color of the connection quality instead of the color block, a rustora addition. Both follow each
+/// `SyncConnectionQuality`.
+pub fn setup_latency_widget(ui: &mut Ui, parent: WidgetId, client: Option<&Client>, net: &Net) {
+    let visible = client.is_some_and(|c| !c.is_bot());
+    let live = LiveLatency::new(net, client);
+    let mut ping_bounds = None;
+    if let Some(block) = ui.find(parent, "LATENCY") {
+        let l = live.clone();
+        ui.set_visible_fn(block, move || visible && l.milliseconds().is_none());
+        if visible {
+            let l = live.clone();
+            let widget = ui.child(block, "LATENCY_COLOR");
+            ui.get::<ColorBlockWidget>(widget).get_color = Some(Rc::new(move || l.color()));
+        }
+        let ping = ui
+            .find(parent, "LATENCY_PING")
+            .unwrap_or_else(|| ui.load_widget("LATENCY_PING", Some(parent), &WidgetArgs::default()));
+        let l = live.clone();
+        ui.set_visible_fn(ping, move || visible && l.milliseconds().is_some());
+        {
+            let mut label = ui.label(ping);
+            let (l, c) = (live.clone(), live.clone());
+            label.get_text = Some(Rc::new(move || l.short_text()));
+            label.get_color = Some(Rc::new(move || c.color()));
+        }
+        ping_bounds = Some(ui.node(ping).bounds);
+    }
     let tooltip = ui.child(parent, "LATENCY_REGION");
+    if let Some(ping) = ping_bounds {
+        let region = &mut ui.node_mut(tooltip).bounds;
+        let right = (region.x + region.w).max(ping.x + ping.w);
+        region.x = region.x.min(ping.x);
+        region.w = right - region.x;
+    }
     ui.set_visible_fn(tooltip, move || visible);
     if visible {
         ui.get::<ClientTooltipRegionWidget>(tooltip).client = client.cloned();
@@ -866,12 +927,12 @@ pub fn latency_tooltip(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<R
     let x = ui.node(prefix).bounds.x + ui.measure(&prefix_font, &format!("{prefix_text} ")).0;
     ui.node_mut(latency).bounds.x = x;
     let right_margin = ui.node(widget).bounds.w;
-    let description = latency_description(client.as_ref());
-    let color = latency_color(client.as_ref());
+    let live = LiveLatency::new(&services(ui).net, client.as_ref());
     {
         let mut label = ui.get::<LabelWidget>(latency);
-        label.get_text = Some(Rc::new(move || description.to_string()));
-        label.get_color = Some(Rc::new(move || color));
+        let l = live.clone();
+        label.get_text = Some(Rc::new(move || l.description()));
+        label.get_color = Some(Rc::new(move || live.color()));
     }
     let mut logic = LatencyTooltipLogic {
         widget,
@@ -1278,9 +1339,74 @@ pub fn bot_tooltip(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<RefCe
 
 #[cfg(test)]
 mod tests {
-    use rustora_net::extensions::BanTarget;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
-    use super::BanCommand;
+    use rustora_fs::ReadFs;
+    use rustora_net::extensions::BanTarget;
+    use rustora_net::session::{Client, ConnectionQuality};
+
+    use super::{BanCommand, setup_latency_widget};
+    use crate::assets::Assets;
+    use crate::loader::WidgetLoader;
+    use crate::net::Net;
+    use crate::widget::{Ui, WidgetArgs};
+
+    struct Chrome(Vec<u8>);
+
+    impl ReadFs for Chrome {
+        fn try_open(&self, filename: &str) -> Option<Vec<u8>> {
+            (filename == "lobby-players.yaml").then(|| self.0.clone())
+        }
+
+        fn exists(&self, filename: &str) -> bool {
+            filename == "lobby-players.yaml"
+        }
+    }
+
+    /// The latency in the row of a non-editable player: the color block until a rustora server sends the latency,
+    /// then the milliseconds in the quality color, at most "999+", with the tooltip region over them.
+    #[test]
+    fn latency_shows_milliseconds_when_known() {
+        for game in ["common", "cnc"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../data/mods")
+                .join(game)
+                .join("chrome/lobby-players.yaml");
+            let fs: Rc<dyn ReadFs> = Rc::new(Chrome(std::fs::read(path).expect("lobby-players.yaml")));
+            let loader = WidgetLoader::new(&["lobby-players.yaml".to_string()], &*fs).expect("layouts");
+            let mut ui = Ui::new(
+                Rc::new(RefCell::new(Assets::empty(fs))),
+                Rc::new(loader),
+                (800, 600),
+                Rc::new(crate::logic::Services::default()),
+            );
+            let root = ui.root;
+            let bin = ui.load_widget("LOBBY_PLAYER_BIN", Some(root), &WidgetArgs::default());
+            let row = ui.find(bin, "TEMPLATE_NONEDITABLE_PLAYER").expect("template");
+            let client = Client {
+                index: 3,
+                slot: Some("Multi1".to_string()),
+                connection_quality: ConnectionQuality::Moderate,
+                ..Default::default()
+            };
+            let net: Net = Rc::default();
+            net.borrow_mut().session.clients.push(client.clone());
+            setup_latency_widget(&mut ui, row, Some(&client), &net);
+            let (block, ping) = (ui.child(row, "LATENCY"), ui.child(row, "LATENCY_PING"));
+            let text = |ui: &Ui| ui.label(ping).get_text.clone().expect("text")();
+            assert!(ui.is_visible(block) && !ui.is_visible(ping), "{game}");
+            net.borrow_mut().latencies.insert(3, 312);
+            assert!(!ui.is_visible(block) && ui.is_visible(ping), "{game}");
+            assert_eq!(text(&ui), "312");
+            let color = ui.label(ping).get_color.clone().expect("color")();
+            assert_eq!(color, rustora_core::fieldloader::Color::from_argb(255, 255, 165, 0));
+            net.borrow_mut().latencies.insert(3, 1250);
+            assert_eq!(text(&ui), "999+");
+            let (region, ping) = (ui.node(ui.child(row, "LATENCY_REGION")).bounds, ui.node(ping).bounds);
+            assert_eq!((region.x, region.x + region.w), (ping.x, ping.x + ping.w), "{game}");
+        }
+    }
 
     #[test]
     fn ban_commands() {

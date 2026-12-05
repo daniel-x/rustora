@@ -1666,6 +1666,8 @@ impl Server {
         self.send_order_to(player_index, "FluentMessage", &serialize_fluent_message(key, args));
     }
 
+    /// `ReceivePing`. `SyncConnectionQuality` also carries rustora's `Latency@<index>` nodes for the clients with a
+    /// known latency, a bot with that of its controller.
     fn receive_ping(&mut self, player_index: i32, history: &[i32]) {
         if history.is_empty() {
             return;
@@ -1685,12 +1687,17 @@ impl Server {
             }
         }
         if self.ping_updated.elapsed() > Duration::from_secs(5) {
-            let nodes: Vec<MiniYamlNode> = self
+            let mut nodes: Vec<MiniYamlNode> = self
                 .lobby
                 .clients
                 .iter()
                 .map(|c| MiniYamlNode::with_value_str(format!("ConnectionQuality@{}", c.index), c.connection_quality.name()))
                 .collect();
+            nodes.extend(self.lobby.clients.iter().filter_map(|c| {
+                let pinged = if c.is_bot() { c.bot_controller_client_index } else { c.index };
+                let latency = self.latencies.get(&pinged)?;
+                Some(extensions::latency_node(c.index, *latency))
+            }));
             self.broadcast_order("SyncConnectionQuality", &nodes_to_string(&nodes));
             self.ping_updated = Instant::now();
         }

@@ -8,6 +8,13 @@ Label@LAG_DISPLAY:
 	VAlign: Top
 	Contrast: true
 
+Label@LATENCY_PING:
+	X: -5
+	Width: 19
+	Height: 25
+	Font: TinyBold
+	Align: Right
+
 Container@GENERAL_CHAT:
 	Logic: GeneralChatLogic
 	Children:

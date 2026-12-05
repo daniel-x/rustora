@@ -804,6 +804,7 @@ pub fn process_client_order(
                     c.connection_quality = quality;
                 }
             }
+            net.latencies = extensions::parse_latencies(text).into_iter().collect();
         }
         "SyncClientPings" => {}
         extensions::SYNC_CLIENT_SOFTWARE => {

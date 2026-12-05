@@ -285,7 +285,7 @@ impl Lobby {
             }
             Some(client) if client.index == local_id || (client.is_bot() && is_host) => {
                 let row = self.reuse_or_clone(ui, idx, self.template_editable_player);
-                utils::setup_latency_widget(ui, row, Some(client));
+                utils::setup_latency_widget(ui, row, Some(client), net);
                 if client.is_bot() {
                     utils::setup_editable_slot_widget(ui, row, slot, Some(client), net, &rules);
                 } else {
@@ -301,7 +301,7 @@ impl Lobby {
             }
             Some(client) => {
                 let row = self.reuse_or_clone(ui, idx, self.template_noneditable_player);
-                utils::setup_latency_widget(ui, row, Some(client));
+                utils::setup_latency_widget(ui, row, Some(client), net);
                 utils::setup_color_widget(ui, row, client);
                 utils::setup_faction_widget(ui, row, client, &factions);
                 if is_host {
@@ -352,7 +352,7 @@ impl Lobby {
             }
             row
         };
-        utils::setup_latency_widget(ui, row, Some(client));
+        utils::setup_latency_widget(ui, row, Some(client), net);
         self.place_row(ui, idx, row);
     }
 

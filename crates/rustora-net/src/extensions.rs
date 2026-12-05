@@ -48,6 +48,28 @@ pub fn parse_client_software(text: &str) -> Vec<(i32, String)> {
         .collect()
 }
 
+/// The key prefix of the `Latency@<index>: <milliseconds>` nodes that a rustora server adds to the
+/// `SyncConnectionQuality` order: the average round trip of each client's pings, from which the server derives its
+/// connection quality. OpenRA clients use only the `ConnectionQuality@<index>` nodes of that order.
+pub const LATENCY_PREFIX: &str = "Latency@";
+
+/// The `Latency@<index>` node of a client whose pings take `latency_ms` on average.
+pub fn latency_node(index: i32, latency_ms: i32) -> MiniYamlNode {
+    MiniYamlNode::with_value_str(format!("{LATENCY_PREFIX}{index}"), latency_ms.to_string())
+}
+
+/// The client indices and latencies in milliseconds of the `Latency@<index>` nodes of a `SyncConnectionQuality` text.
+pub fn parse_latencies(text: &str) -> Vec<(i32, i32)> {
+    MiniYaml::from_str(text, "SyncConnectionQuality", true)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|n| {
+            let index = n.key.strip_prefix(LATENCY_PREFIX)?.parse().ok()?;
+            Some((index, n.value.value_str().trim().parse().ok()?))
+        })
+        .collect()
+}
+
 /// What the server sees of one client.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClientLag {
@@ -142,6 +164,18 @@ impl BanTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latencies_read_back_beside_connection_quality() {
+        let nodes = vec![
+            MiniYamlNode::with_value_str("ConnectionQuality@0", "Good"),
+            latency_node(0, 87),
+            MiniYamlNode::with_value_str("ConnectionQuality@2", "Poor"),
+            latency_node(2, 1250),
+        ];
+        assert_eq!(parse_latencies(&nodes_to_string(&nodes)), vec![(0, 87), (2, 1250)]);
+        assert_eq!(parse_latencies("ConnectionQuality@0: Good\n"), Vec::new());
+    }
 
     #[test]
     fn texts_read_back() {

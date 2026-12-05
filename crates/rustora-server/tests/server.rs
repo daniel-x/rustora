@@ -533,7 +533,8 @@ fn empty_tick(frame: i32) -> Tick {
 
 /// A WebTransport client gets the pings as datagrams once its handshake is accepted, already in the lobby, and none on
 /// the stream. A client that waits 1.5 s with its handshake gets no ping in that time. Its answers count for its
-/// connection quality: answers with a timestamp 1000 ms in the past make it poor.
+/// connection quality: answers with a timestamp 1000 ms in the past make it poor, and `SyncConnectionQuality` carries
+/// the latency of at least 1000 ms in a `Latency@<index>` node.
 #[test]
 fn web_transport_pings_go_as_datagrams_in_the_lobby() {
     let Some(engine) = engine_dir() else { return };
@@ -567,6 +568,12 @@ fn web_transport_pings_go_as_datagrams_in_the_lobby() {
     assert!(w.pump(VERSION, TestClient::joined));
     let poor = format!("ConnectionQuality@{}: Poor", w.index);
     assert!(w.pump(VERSION, |c| c.got(&poor)), "{:?}", w.messages);
+    let quality = w.messages.iter().find(|m| m.contains(&poor)).unwrap();
+    let latencies = rustora_net::extensions::parse_latencies(quality);
+    assert!(
+        latencies.iter().any(|&(i, ms)| i == w.index && (1000..1100).contains(&ms)),
+        "{quality}"
+    );
     assert!(pings.load(Ordering::Relaxed) >= 3);
     assert_eq!(w.stream_pings, 0);
 }
