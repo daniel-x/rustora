@@ -53,6 +53,13 @@ pub fn profile(fingerprint: &str) -> Option<Option<PlayerProfile>> {
     Some(body.and_then(|b| parse_profile(&String::from_utf8_lossy(&b))))
 }
 
+/// Sets the download of the profile of `fingerprint`: the finished `body`, or a running download for `None`.
+#[cfg(test)]
+pub(crate) fn set_profile(fingerprint: &str, body: Option<&str>) {
+    let download = Arc::new(Mutex::new(body.map(|b| Some(b.as_bytes().to_vec()))));
+    DATABASE.with(|d| d.borrow_mut().profiles.insert(fingerprint.to_string(), download));
+}
+
 /// `PlayerDatabase.GetIcon`: the URL and PNG data of the badge icon for the pixel density, once loaded. The density
 /// follows the user interface scale.
 pub fn icon(badge: &PlayerBadge, ui_scale: f32) -> Option<(String, Vec<u8>)> {

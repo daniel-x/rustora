@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) The rustora authors. Ported from OpenRA, Copyright (c) The OpenRA Developers and Contributors.
 
-//! Ports of `RegisteredProfileTooltipLogic.cs` and `PlayerProfileBadgesLogic.cs`.
+//! Ports of `RegisteredProfileTooltipLogic.cs` and `PlayerProfileBadgesLogic.cs`. As a rustora addition, the tooltip
+//! of a registered player also shows the location and the anonymized IP address, like the tooltip of an anonymous
+//! player.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -36,7 +38,8 @@ fn set_text(ui: &mut Ui, label: WidgetId, text: String) {
     ui.label(label).get_text = Some(Rc::new(move || text.clone()));
 }
 
-/// `RegisteredProfileTooltipLogic`: shows a loading message until the profile download finishes.
+/// `RegisteredProfileTooltipLogic`: shows a loading message until the profile download finishes. The location and the
+/// address rows follow the header lines.
 pub fn registered(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<RefCell<dyn ChromeLogic>> {
     let Some(client) = client(args) else {
         return cell(NoLogic);
@@ -52,7 +55,7 @@ pub fn registered(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<RefCel
     let l = loaded.clone();
     ui.set_visible_fn(message_header, move || !l.get());
     let max_width = ui.node(widget).bounds.w;
-    let tooltip = RegisteredTooltip {
+    let mut tooltip = RegisteredTooltip {
         widget,
         header,
         badges,
@@ -63,13 +66,15 @@ pub fn registered(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<RefCel
         loaded,
         done: false,
         max_width,
+        address: None,
+        address_width: 0,
     };
-    tooltip.show_message(ui, "label-loading-player-profile");
     let message_height = ui.node(message_header).bounds.h;
     ui.node_mut(header).bounds.h += message_height;
+    tooltip.add_address(ui);
+    tooltip.show_message(ui, "label-loading-player-profile");
     ui.node_mut(widget).bounds.h = ui.node(header).bounds.h;
     ui.node_mut(badges).visible = false;
-    let mut tooltip = tooltip;
     tooltip.poll(ui);
     cell(tooltip)
 }
@@ -85,12 +90,49 @@ struct RegisteredTooltip {
     loaded: Rc<std::cell::Cell<bool>>,
     done: bool,
     max_width: i32,
+    /// The rows with the location and the address, if the client has either.
+    address: Option<WidgetId>,
+    /// The width that the address rows need.
+    address_width: i32,
 }
 
 impl RegisteredTooltip {
+    /// Adds the rows with the location and the address right below the message, with its left margin.
+    fn add_address(&mut self, ui: &mut Ui) {
+        if self.client.location.is_none() && self.client.anonymized_ip_address.is_none() {
+            return;
+        }
+        let address = ui.load_widget("PLAYER_PROFILE_ADDRESS_INSERT", Some(self.header), &WidgetArgs::default());
+        let margin = ui.node(self.message_label).bounds.x;
+        ui.node_mut(address).bounds.y = ui.node(self.message_header).bounds.y + ui.node(self.message_label).bounds.bottom();
+        let mut height = 0;
+        let rows = [
+            ("LOCATION", self.client.location.clone()),
+            ("IP", self.client.anonymized_ip_address.clone()),
+        ];
+        for (name, text) in rows {
+            let label = ui.child(address, name);
+            let Some(text) = text else {
+                ui.node_mut(label).visible = false;
+                continue;
+            };
+            let font = ui.label(label).font.clone();
+            let text = ui.truncate_text(&font, &text, self.max_width - 2 * margin);
+            self.address_width = self.address_width.max(text_width(ui, label, &text) + 2 * margin);
+            set_text(ui, label, text);
+            let bounds = &mut ui.node_mut(label).bounds;
+            bounds.x = margin;
+            bounds.y = height;
+            height += bounds.h;
+        }
+        ui.node_mut(address).bounds.h = height;
+        ui.node_mut(self.header).bounds.h += height;
+        self.address = Some(address);
+    }
+
     fn show_message(&self, ui: &mut Ui, key: &str) {
         let text = message(ui, key);
-        let width = text_width(ui, self.message_label, &text) + 2 * ui.node(self.message_label).bounds.x;
+        let width = (text_width(ui, self.message_label, &text) + 2 * ui.node(self.message_label).bounds.x).max(self.address_width);
         set_text(ui, self.message_label, text);
         ui.node_mut(self.header).bounds.w = width;
         ui.node_mut(self.widget).bounds.w = width;
@@ -118,7 +160,7 @@ impl RegisteredTooltip {
         let header_offset = ui.node(self.profile_header).bounds.h - ui.node(self.message_header).bounds.h;
         set_text(ui, name, profile.profile_name.clone());
         set_text(ui, rank, profile.profile_rank.clone());
-        let mut width = text_width(ui, name, &profile.profile_name) + 2 * ui.node(name).bounds.x;
+        let mut width = (text_width(ui, name, &profile.profile_name) + 2 * ui.node(name).bounds.x).max(self.address_width);
         width = width.max(text_width(ui, rank, &profile.profile_rank) + 2 * ui.node(rank).bounds.x);
         ui.node_mut(self.header).bounds.h += header_offset;
         let header_height = ui.node(self.header).bounds.h;
@@ -131,6 +173,10 @@ impl RegisteredTooltip {
             ui.node_mut(self.profile_header).bounds.h += admin_height;
             ui.node_mut(self.header).bounds.h += admin_height;
             ui.node_mut(self.badges).bounds.y += admin_height;
+        }
+        if let Some(address) = self.address {
+            let last_line = if self.client.is_admin { admin } else { rank };
+            ui.node_mut(address).bounds.y = ui.node(self.profile_header).bounds.y + ui.node(last_line).bounds.bottom();
         }
         let max_width = self.max_width;
         if !profile.badges.is_empty() {
@@ -219,4 +265,102 @@ pub fn badges(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<RefCell<dy
     ui.node_mut(widget).bounds.h = offset;
     ui.dispose_detached(template);
     cell(NoLogic)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use rustora_fs::ReadFs;
+    use rustora_net::session::Client;
+
+    use crate::assets::Assets;
+    use crate::loader::WidgetLoader;
+    use crate::player_database;
+    use crate::widget::{Ui, WidgetArgs, WidgetId};
+
+    struct Chrome(Vec<u8>);
+
+    impl ReadFs for Chrome {
+        fn try_open(&self, filename: &str) -> Option<Vec<u8>> {
+            (filename == "tooltips.yaml").then(|| self.0.clone())
+        }
+
+        fn exists(&self, filename: &str) -> bool {
+            filename == "tooltips.yaml"
+        }
+    }
+
+    fn tooltip(game: &str, client: Client) -> (Ui, WidgetId) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/mods")
+            .join(game)
+            .join("chrome/tooltips.yaml");
+        let fs: Rc<dyn ReadFs> = Rc::new(Chrome(std::fs::read(path).expect("tooltips.yaml")));
+        let loader = WidgetLoader::new(&["tooltips.yaml".to_string()], &*fs).expect("layouts");
+        let mut ui = Ui::new(
+            Rc::new(RefCell::new(Assets::empty(fs))),
+            Rc::new(loader),
+            (800, 600),
+            Rc::new(crate::logic::Services::default()),
+        );
+        let args = WidgetArgs::default().with_value("client", Some(client));
+        let widget = ui.load_widget("REGISTERED_PLAYER_TOOLTIP", None, &args);
+        (ui, widget)
+    }
+
+    fn registered(fingerprint: &str, is_admin: bool) -> Client {
+        Client {
+            fingerprint: Some(fingerprint.to_string()),
+            location: Some("Germany".to_string()),
+            anonymized_ip_address: Some("192.0.2.*".to_string()),
+            is_admin,
+            ..Client::default()
+        }
+    }
+
+    /// The bottoms of the header lines, the tops and bottoms of the address rows and the header and tooltip heights.
+    fn layout(ui: &Ui, widget: WidgetId) -> (i32, [i32; 2], i32, i32) {
+        let header = ui.child(widget, "HEADER");
+        let address = ui.child(header, "PLAYER_PROFILE_ADDRESS_INSERT");
+        let ip = ui.child(address, "IP");
+        let top = ui.node(address).bounds.y;
+        (
+            top,
+            [top + ui.node(ip).bounds.y, top + ui.node(ip).bounds.bottom()],
+            ui.node(header).bounds.h,
+            ui.node(widget).bounds.h,
+        )
+    }
+
+    #[test]
+    fn a_registered_player_shows_the_address_below_the_header_lines() {
+        player_database::set_profile("loading", None);
+        player_database::set_profile("loaded", Some("Player:\n\tProfileName: someone\n\tProfileRank: Player\n"));
+        let expected = [
+            ("common", "loading", false, (23, [35, 47], 50, 50)),
+            ("common", "loaded", false, (36, [48, 60], 67, 67)),
+            ("common", "loaded", true, (48, [60, 72], 79, 79)),
+            ("cnc", "loading", false, (24, [36, 48], 50, 50)),
+            ("cnc", "loaded", true, (48, [60, 72], 78, 78)),
+        ];
+        for (game, fingerprint, is_admin, layout_of) in expected {
+            let (ui, widget) = tooltip(game, registered(fingerprint, is_admin));
+            assert_eq!(layout(&ui, widget), layout_of, "{game} {fingerprint} admin {is_admin}");
+        }
+    }
+
+    #[test]
+    fn a_registered_player_without_an_address_gets_no_rows() {
+        player_database::set_profile("quiet", None);
+        let client = Client {
+            fingerprint: Some("quiet".to_string()),
+            ..Client::default()
+        };
+        let (ui, widget) = tooltip("common", client);
+        let header = ui.child(widget, "HEADER");
+        assert!(ui.find(header, "PLAYER_PROFILE_ADDRESS_INSERT").is_none());
+        assert_eq!(ui.node(widget).bounds.h, 26);
+    }
 }

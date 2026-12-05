@@ -50,3 +50,12 @@ Label@GENERAL_CHAT_USER:
 	X: 5
 	Height: 16
 	Shadow: true
+
+Container@PLAYER_PROFILE_ADDRESS_INSERT:
+	Children:
+		Label@LOCATION:
+			Height: 12
+			Font: TinyBold
+		Label@IP:
+			Height: 12
+			Font: TinyBold
