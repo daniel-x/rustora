@@ -39,7 +39,7 @@ struct Stats {
     built: VecDeque<Instant>,
     drawn: VecDeque<Instant>,
     tick_target: Option<Target>,
-    frame_target: Option<Target>,
+    frame_limits: Vec<Target>,
     lag: Vec<String>,
 }
 
@@ -99,8 +99,9 @@ pub fn set_tick_target(target: Option<Target>) {
     STATS.with(|s| s.borrow_mut().tick_target = target);
 }
 
-pub fn set_frame_target(target: Option<Target>) {
-    STATS.with(|s| s.borrow_mut().frame_target = target);
+/// Sets the limits of the frame rate, which is the lowest of them.
+pub fn set_frame_limits(limits: Vec<Target>) {
+    STATS.with(|s| s.borrow_mut().frame_limits = limits);
 }
 
 /// Sets the lines of the lag table, empty outside of network games.
@@ -160,7 +161,8 @@ pub struct FrameStats {
     pub drawn: usize,
     /// The longest time between two drawn frames in milliseconds.
     pub longest_gap_ms: f64,
-    pub target: Option<Target>,
+    /// The limits of the frame rate, none if it is unlimited.
+    pub limits: Vec<Target>,
 }
 
 pub fn frame_stats() -> FrameStats {
@@ -174,7 +176,7 @@ pub fn frame_stats() -> FrameStats {
             built: s.built.len(),
             drawn: s.drawn.len(),
             longest_gap_ms: longest_gap.map_or(0.0, |g| g.as_secs_f64() * 1000.0),
-            target: s.frame_target.clone(),
+            limits: s.frame_limits.clone(),
         }
     })
 }

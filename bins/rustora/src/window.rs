@@ -62,6 +62,15 @@ struct Gpu {
     vsync_optional: bool,
 }
 
+impl Gpu {
+    /// The presents wait for the vertical sync. Only then the redraws wait for the frame callbacks of the window system,
+    /// which winit's `pre_present_notify` asks for: on Wayland they come at the refresh rate of the display, and the frame
+    /// rate without vertical sync would stay at that rate.
+    fn waits_for_vsync(&self) -> bool {
+        self.surface.config.present_mode == wgpu::PresentMode::Fifo || !self.vsync_optional
+    }
+}
+
 /// The present mode with or without vertical sync. With it, the presents wait like OpenRA's swap interval 1; without
 /// it, wgpu takes `Immediate`, else `Mailbox`, else `Fifo`.
 fn present_mode(vsync: bool) -> wgpu::PresentMode {
@@ -401,7 +410,12 @@ impl App {
         };
         let Some(gpu) = self.gpu.as_mut() else { return };
         let window = gpu.window.clone();
-        let report = gpu.surface.present(frame, || window.pre_present_notify());
+        let vsync = gpu.waits_for_vsync();
+        let report = gpu.surface.present(frame, || {
+            if vsync {
+                window.pre_present_notify();
+            }
+        });
         if !self.queue.is_empty() {
             window.request_redraw();
             self.redraw_requested = Some(Instant::now());

@@ -289,6 +289,51 @@ fn tick_target(world: &World, speed_names: &[(i32, String)]) -> rustora_ui::perf
     }
 }
 
+/// Whether the presents wait for the vertical sync of the display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VSync {
+    Off,
+    On,
+    /// The `Graphics.VSync` setting is off, but the surface has no present mode without vertical sync.
+    Forced,
+}
+
+/// The limits of the frame rate: the tick rate of `logic_interval` with `CapFramerateToGameFps`, else `MaxFramerate`
+/// with `CapFramerate`, and the refresh rate `refresh_hz` of the display with `vsync`. The frame rate is the lowest of
+/// them, and unlimited without any.
+fn frame_limits(
+    graphics: &rustora_client::settings::GraphicsSection,
+    logic_interval: i32,
+    vsync: VSync,
+    refresh_hz: Option<f64>,
+) -> Vec<rustora_ui::perf_stats::Target> {
+    use rustora_ui::perf_stats::Target;
+    let mut limits = Vec::new();
+    if graphics.cap_framerate_to_game_fps {
+        limits.push(Target {
+            label: "Game speed".to_string(),
+            rate: Some(1000.0 / f64::from(logic_interval.max(1))),
+        });
+    } else if graphics.cap_framerate {
+        limits.push(Target {
+            label: "Cap".to_string(),
+            rate: Some(f64::from(graphics.max_framerate.clamp(1, 1000))),
+        });
+    }
+    let vsync_label = match vsync {
+        VSync::Off => None,
+        VSync::On => Some("VSync"),
+        VSync::Forced => Some("VSync (forced)"),
+    };
+    if let Some(label) = vsync_label {
+        limits.push(Target {
+            label: label.to_string(),
+            rate: refresh_hz,
+        });
+    }
+    limits
+}
+
 /// `Game.TimestepJankThreshold`.
 const TIMESTEP_JANK_THRESHOLD: i64 = 250;
 
@@ -1299,40 +1344,9 @@ impl Client {
         self.services.settings.borrow().graphics.vsync
     }
 
-    /// The frame rate that the client aims at: the tick rate with `CapFramerateToGameFps`, else the lower of
-    /// `MaxFramerate` with `CapFramerate` and the refresh rate `refresh_hz` of the display with `vsync`.
-    pub fn frame_target(&self, vsync: bool, refresh_hz: Option<f64>) -> rustora_ui::perf_stats::Target {
-        use rustora_ui::perf_stats::Target;
-        let (to_game_fps, cap) = {
-            let graphics = &self.services.settings.borrow().graphics;
-            let cap = graphics.cap_framerate.then(|| f64::from(graphics.max_framerate.clamp(1, 1000)));
-            (graphics.cap_framerate_to_game_fps, cap)
-        };
-        if to_game_fps {
-            return Target {
-                label: "Game speed".to_string(),
-                rate: Some(1000.0 / f64::from(self.logic_interval().max(1))),
-            };
-        }
-        let sync = vsync.then_some(refresh_hz);
-        match (cap, sync) {
-            (Some(cap), Some(Some(hz))) if hz < cap => Target {
-                label: "VSync".to_string(),
-                rate: Some(hz),
-            },
-            (Some(cap), _) => Target {
-                label: "Cap".to_string(),
-                rate: Some(cap),
-            },
-            (None, Some(hz)) => Target {
-                label: "VSync".to_string(),
-                rate: hz,
-            },
-            (None, None) => Target {
-                label: "Uncapped".to_string(),
-                rate: None,
-            },
-        }
+    /// The limits of the frame rate, see [`frame_limits`].
+    pub fn frame_limits(&self, vsync: VSync, refresh_hz: Option<f64>) -> Vec<rustora_ui::perf_stats::Target> {
+        frame_limits(&self.services.settings.borrow().graphics, self.logic_interval(), vsync, refresh_hz)
     }
 
     /// True if `Game.Loop` builds a frame before the next logic tick: in regular gameplay, which excludes replays and
@@ -1976,5 +1990,39 @@ pub fn screenshot(engine: &Path, support: &str, size: (u32, u32), clicks: &[(i32
         .expect("encode webp");
     for (what, count) in client.ui.loader.missing.borrow().iter() {
         eprintln!("not ported: {what} ({count})");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustora_client::settings::GraphicsSection;
+
+    use super::{VSync, frame_limits};
+
+    fn texts(graphics: &GraphicsSection, vsync: VSync, refresh_hz: Option<f64>) -> Vec<(String, Option<f64>)> {
+        frame_limits(graphics, 40, vsync, refresh_hz)
+            .into_iter()
+            .map(|t| (t.label, t.rate))
+            .collect()
+    }
+
+    #[test]
+    fn frame_limits_list_cap_and_vsync() {
+        let mut graphics = GraphicsSection {
+            cap_framerate: false,
+            ..Default::default()
+        };
+        assert!(texts(&graphics, VSync::Off, Some(144.0)).is_empty());
+        graphics.cap_framerate = true;
+        graphics.max_framerate = 60;
+        assert_eq!(
+            texts(&graphics, VSync::On, Some(144.0)),
+            [("Cap".to_string(), Some(60.0)), ("VSync".to_string(), Some(144.0))]
+        );
+        graphics.cap_framerate_to_game_fps = true;
+        assert_eq!(
+            texts(&graphics, VSync::Forced, None),
+            [("Game speed".to_string(), Some(25.0)), ("VSync (forced)".to_string(), None)]
+        );
     }
 }

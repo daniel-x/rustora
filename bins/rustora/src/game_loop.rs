@@ -38,7 +38,7 @@ use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
-use crate::client::{Client, Startup};
+use crate::client::{Client, Startup, VSync};
 use crate::frames::{Frame, FrameQueue, Presented};
 
 /// `MaxLogicTicksBehind` of `Game.Loop`.
@@ -606,13 +606,17 @@ impl GameLoop {
 
     /// Tells the main thread the `Graphics.VSync` setting when it changed, like `Renderer.SetVSyncEnabled`. Returns
     /// whether the presents wait for the vertical sync.
-    fn apply_vsync(&mut self) -> bool {
+    fn apply_vsync(&mut self) -> VSync {
         let wanted = self.vsync_allowed && self.client.vsync_setting();
         if self.vsync_sent != Some(wanted) {
             self.vsync_sent = Some(wanted);
             self.link.send(ToMain::VSync(wanted));
         }
-        wanted || !self.vsync_optional
+        match (wanted, self.vsync_optional) {
+            (true, _) => VSync::On,
+            (false, true) => VSync::Off,
+            (false, false) => VSync::Forced,
+        }
     }
 
     /// One pass of `Game.Loop`: at most one logic tick and at most one frame, when they are due. A tick waits while
@@ -625,7 +629,7 @@ impl GameLoop {
         let render_interval = Duration::from_millis(self.client.render_interval() as u64);
         let frame_skip = self.client.frame_skip();
         let vsync = self.apply_vsync();
-        rustora_ui::perf_stats::set_frame_target(Some(self.client.frame_target(vsync, self.refresh_hz)));
+        rustora_ui::perf_stats::set_frame_limits(self.client.frame_limits(vsync, self.refresh_hz));
         let now = Instant::now();
         if now.saturating_duration_since(self.next_logic) > MAX_LOGIC_BEHIND {
             self.next_logic = now;

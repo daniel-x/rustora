@@ -103,7 +103,7 @@ impl PerfDebug {
         let frames = perf_stats::frame_stats();
         let ticks = perf_stats::tick_stats();
         let mut lines = vec![
-            format!("{fps:.1} fps ({})", target_text(frames.target.as_ref(), "fps")),
+            format!("{fps:.1} fps ({})", limits_text(&frames.limits)),
             format!(
                 "fps: {} built, {} drawn, {} skipped, longest gap {:.0} ms",
                 frames.built,
@@ -239,6 +239,14 @@ fn target_text(target: Option<&Target>, unit: &str) -> String {
         Some(Target { label, rate: None }) => label.clone(),
         None => "unknown".to_string(),
     }
+}
+
+/// The limits of the frame rate, separated by commas, or "Uncapped" without any.
+fn limits_text(limits: &[Target]) -> String {
+    if limits.is_empty() {
+        return "Uncapped".to_string();
+    }
+    limits.iter().map(|t| target_text(Some(t), "fps")).collect::<Vec<_>>().join(", ")
 }
 
 fn part_name(part: TickPart) -> String {
