@@ -804,14 +804,15 @@ pub fn process_client_order(
                     c.connection_quality = quality;
                 }
             }
-            net.latencies = extensions::parse_latencies(text).into_iter().collect();
         }
+        extensions::SYNC_LATENCY => net.latencies = extensions::parse_latencies(text).into_iter().collect(),
         "SyncClientPings" => {}
         extensions::SYNC_CLIENT_SOFTWARE => {
             net.client_software = extensions::parse_client_software(text).into_iter().collect();
         }
         extensions::LAG_REPORT => {
             if let Some(report) = extensions::LagReport::parse(text) {
+                net.latencies = report.clients.iter().filter_map(|c| Some((c.index, c.ping_ms?))).collect();
                 net.lag_report = Some((run_time, report));
             }
         }

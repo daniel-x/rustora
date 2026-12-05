@@ -18,6 +18,10 @@ pub const SYNC_CLIENT_SOFTWARE: &str = "SyncClientSoftware";
 pub const CLIENT_ACTIVE: &str = "ClientActive";
 /// Server to clients, once per second while a game runs: what the server sees of the lag.
 pub const LAG_REPORT: &str = "LagReport";
+/// Server to clients, once per second in the lobby: `Latency@<index>: <milliseconds>`, the average ping round trip of
+/// each human client with a known one, from which the server derives its connection quality. In a game the
+/// `LagReport` carries the same values.
+pub const SYNC_LATENCY: &str = "SyncLatency";
 
 /// The software that a client counts as when it does not announce one.
 pub const OPENRA_SOFTWARE: &str = "OpenRA";
@@ -48,23 +52,22 @@ pub fn parse_client_software(text: &str) -> Vec<(i32, String)> {
         .collect()
 }
 
-/// The key prefix of the `Latency@<index>: <milliseconds>` nodes that a rustora server adds to the
-/// `SyncConnectionQuality` order: the average round trip of each client's pings, from which the server derives its
-/// connection quality. OpenRA clients use only the `ConnectionQuality@<index>` nodes of that order.
-pub const LATENCY_PREFIX: &str = "Latency@";
-
-/// The `Latency@<index>` node of a client whose pings take `latency_ms` on average.
-pub fn latency_node(index: i32, latency_ms: i32) -> MiniYamlNode {
-    MiniYamlNode::with_value_str(format!("{LATENCY_PREFIX}{index}"), latency_ms.to_string())
+/// The `SyncLatency` text: `Latency@<index>: <milliseconds>` for each client index and latency.
+pub fn serialize_latencies(latencies: &[(i32, i32)]) -> String {
+    let nodes: Vec<MiniYamlNode> = latencies
+        .iter()
+        .map(|(index, ms)| MiniYamlNode::with_value_str(format!("Latency@{index}"), ms.to_string()))
+        .collect();
+    nodes_to_string(&nodes)
 }
 
-/// The client indices and latencies in milliseconds of the `Latency@<index>` nodes of a `SyncConnectionQuality` text.
+/// The client indices and latencies in milliseconds of a `SyncLatency` text.
 pub fn parse_latencies(text: &str) -> Vec<(i32, i32)> {
-    MiniYaml::from_str(text, "SyncConnectionQuality", true)
+    MiniYaml::from_str(text, SYNC_LATENCY, true)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|n| {
-            let index = n.key.strip_prefix(LATENCY_PREFIX)?.parse().ok()?;
+            let index = n.key.strip_prefix("Latency@")?.parse().ok()?;
             Some((index, n.value.value_str().trim().parse().ok()?))
         })
         .collect()
@@ -166,15 +169,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn latencies_read_back_beside_connection_quality() {
-        let nodes = vec![
-            MiniYamlNode::with_value_str("ConnectionQuality@0", "Good"),
-            latency_node(0, 87),
-            MiniYamlNode::with_value_str("ConnectionQuality@2", "Poor"),
-            latency_node(2, 1250),
-        ];
-        assert_eq!(parse_latencies(&nodes_to_string(&nodes)), vec![(0, 87), (2, 1250)]);
-        assert_eq!(parse_latencies("ConnectionQuality@0: Good\n"), Vec::new());
+    fn latencies_read_back() {
+        let latencies = vec![(0, 87), (2, 1250)];
+        assert_eq!(parse_latencies(&serialize_latencies(&latencies)), latencies);
+        assert_eq!(parse_latencies("Latency@1: x\nOther@2: 5\n"), Vec::new());
     }
 
     #[test]

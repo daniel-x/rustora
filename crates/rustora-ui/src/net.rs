@@ -138,8 +138,8 @@ pub struct NetState {
     /// The software of the clients that announced it, from rustora's `SyncClientSoftware` extension. Others count
     /// as OpenRA.
     pub client_software: rustora_core::hash::HashMap<i32, String>,
-    /// The average ping round trip in milliseconds of each client, from the `Latency@<index>` nodes of the last
-    /// `SyncConnectionQuality` of a rustora server. Empty on OpenRA servers.
+    /// The average ping round trip in milliseconds of each human client, from the last `SyncLatency` (lobby) or
+    /// `LagReport` (game) of a rustora server. Empty on OpenRA servers.
     pub latencies: rustora_core::hash::HashMap<i32, i32>,
     /// The last `LagReport` of a rustora server and the `Game.RunTime` it arrived at.
     pub lag_report: Option<(i64, rustora_net::extensions::LagReport)>,

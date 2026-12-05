@@ -255,6 +255,17 @@ pub(crate) fn yaml(fields: Vec<(&str, String)>) -> MiniYaml {
 }
 
 impl ConnectionQuality {
+    /// The quality of an average ping round trip of `latency_ms`, as `Server.ReceivePing` derives it.
+    pub fn from_latency(latency_ms: i32) -> ConnectionQuality {
+        if latency_ms < 240 {
+            ConnectionQuality::Good
+        } else if latency_ms < 360 {
+            ConnectionQuality::Moderate
+        } else {
+            ConnectionQuality::Poor
+        }
+    }
+
     /// The quality of its name, as `name` writes it.
     pub fn from_name(name: &str) -> Option<ConnectionQuality> {
         [ConnectionQuality::Good, ConnectionQuality::Moderate, ConnectionQuality::Poor]

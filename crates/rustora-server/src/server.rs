@@ -504,6 +504,8 @@ pub struct Server {
     max_packet_delay: u64,
     /// When the last lag report went out, in `run_time` milliseconds.
     last_lag_report: u64,
+    /// When the next `SyncLatency` is due in the lobby.
+    next_latency_sync: Instant,
     forensics: Forensics,
 }
 
@@ -654,6 +656,7 @@ impl Server {
             latencies: HashMap::default(),
             max_packet_delay: 0,
             last_lag_report: 0,
+            next_latency_sync: Instant::now(),
             forensics: Forensics::default(),
         })
     }
@@ -665,7 +668,8 @@ impl Server {
                 .look_up_master_server(run_time(self.start), &self.settings.server_advertise_url);
         }
         while self.state != ServerState::ShuttingDown {
-            if let Ok(e) = self.events_rx.recv_timeout(self.time_to_flush_datagrams()) {
+            let timeout = self.time_to_flush_datagrams().min(self.time_to_latency_sync());
+            if let Ok(e) = self.events_rx.recv_timeout(timeout) {
                 self.handle_event(e);
                 let more: Vec<Event> = self.events_rx.try_iter().take(EVENT_BATCH).collect();
                 for e in more {
@@ -682,6 +686,7 @@ impl Server {
                 forward.renew_if_due();
             }
             self.lag_report_tick();
+            self.latency_sync_tick();
             if self.state == ServerState::GameStarted {
                 self.send_tick_scales();
                 if self.conns.is_empty() {
@@ -1666,38 +1671,53 @@ impl Server {
         self.send_order_to(player_index, "FluentMessage", &serialize_fluent_message(key, args));
     }
 
-    /// `ReceivePing`. `SyncConnectionQuality` also carries rustora's `Latency@<index>` nodes for the clients with a
-    /// known latency, a bot with that of its controller.
+    /// How long the server may wait before the next `SyncLatency` is due; a second outside the lobby.
+    fn time_to_latency_sync(&self) -> Duration {
+        match self.state {
+            ServerState::WaitingPlayers => self.next_latency_sync.saturating_duration_since(Instant::now()),
+            _ => Duration::from_secs(1),
+        }
+    }
+
+    /// Sends the `SyncLatency` extension once per second in the lobby, when the server knows a latency.
+    fn latency_sync_tick(&mut self) {
+        let now = Instant::now();
+        if self.state != ServerState::WaitingPlayers || now < self.next_latency_sync {
+            return;
+        }
+        self.next_latency_sync = now + Duration::from_secs(1);
+        let latencies: Vec<(i32, i32)> = self
+            .lobby
+            .clients
+            .iter()
+            .filter(|c| !c.is_bot())
+            .filter_map(|c| Some((c.index, *self.latencies.get(&c.index)?)))
+            .collect();
+        if !latencies.is_empty() {
+            self.broadcast_order(extensions::SYNC_LATENCY, &extensions::serialize_latencies(&latencies));
+        }
+    }
+
+    /// `ReceivePing`.
     fn receive_ping(&mut self, player_index: i32, history: &[i32]) {
         if history.is_empty() {
             return;
         }
         let latency = history.iter().sum::<i32>() / history.len() as i32;
         self.latencies.insert(player_index, latency);
-        let quality = if latency < 240 {
-            ConnectionQuality::Good
-        } else if latency < 360 {
-            ConnectionQuality::Moderate
-        } else {
-            ConnectionQuality::Poor
-        };
+        let quality = ConnectionQuality::from_latency(latency);
         for c in &mut self.lobby.clients {
             if c.index == player_index || (c.is_bot() && c.bot_controller_client_index == player_index) {
                 c.connection_quality = quality;
             }
         }
         if self.ping_updated.elapsed() > Duration::from_secs(5) {
-            let mut nodes: Vec<MiniYamlNode> = self
+            let nodes: Vec<MiniYamlNode> = self
                 .lobby
                 .clients
                 .iter()
                 .map(|c| MiniYamlNode::with_value_str(format!("ConnectionQuality@{}", c.index), c.connection_quality.name()))
                 .collect();
-            nodes.extend(self.lobby.clients.iter().filter_map(|c| {
-                let pinged = if c.is_bot() { c.bot_controller_client_index } else { c.index };
-                let latency = self.latencies.get(&pinged)?;
-                Some(extensions::latency_node(c.index, *latency))
-            }));
             self.broadcast_order("SyncConnectionQuality", &nodes_to_string(&nodes));
             self.ping_updated = Instant::now();
         }

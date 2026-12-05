@@ -301,7 +301,12 @@ impl LiveLatency {
         }
     }
 
+    /// The connection quality of the latency when it is known, so that number and color agree between two
+    /// `SyncConnectionQuality` orders, else that of the last `SyncConnectionQuality`.
     fn quality(&self) -> Option<ConnectionQuality> {
+        if let Some(ms) = self.milliseconds() {
+            return Some(ConnectionQuality::from_latency(ms));
+        }
         let net = self.net.borrow();
         net.session
             .client_with_index(self.index)
@@ -341,7 +346,7 @@ impl LiveLatency {
 
 /// `SetupLatencyWidget`. When a rustora server sends the latency of the client, the row shows it in milliseconds in
 /// the color of the connection quality instead of the color block, a rustora addition. Both follow each
-/// `SyncConnectionQuality`.
+/// `SyncConnectionQuality` and `SyncLatency`.
 pub fn setup_latency_widget(ui: &mut Ui, parent: WidgetId, client: Option<&Client>, net: &Net) {
     let visible = client.is_some_and(|c| !c.is_bot());
     let live = LiveLatency::new(net, client);
