@@ -109,20 +109,27 @@ impl Bar {
 
     /// `PerformKeyboardOrderOnSelection`.
     fn order_selection(&self, f: impl Fn(ActorRef) -> Order) {
-        for a in self.read(|s| s.actors.clone()) {
-            self.ingame.world.issue_order(f(a));
-        }
+        let orders: Vec<Order> = self.read(|s| s.actors.clone()).into_iter().map(f).collect();
+        self.issue_with_voice(orders);
     }
 
     /// `PerformDeployOrderOnSelection`.
     fn deploy_selection(&self, queued: bool) {
-        for (a, d) in self.read(|s| s.deploys.clone()) {
-            if d.can_issue_deploy_order(&a, queued)
-                && let Some(o) = d.issue_deploy_order(&a, queued)
-            {
-                self.ingame.world.issue_order(o);
-            }
+        let orders: Vec<Order> = self
+            .read(|s| s.deploys.clone())
+            .into_iter()
+            .filter(|(a, d)| d.can_issue_deploy_order(a, queued))
+            .filter_map(|(a, d)| d.issue_deploy_order(&a, queued))
+            .collect();
+        self.issue_with_voice(orders);
+    }
+
+    /// Issues the orders, then `PlayVoiceForOrders`.
+    fn issue_with_voice(&self, orders: Vec<Order>) {
+        for o in &orders {
+            self.ingame.world.issue_order(o.clone());
         }
+        rustora_engine::sound::play_voice_for_orders(&orders);
     }
 }
 
