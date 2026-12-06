@@ -2354,6 +2354,7 @@ impl Activity for ReturnToBase {
             .map(|d| TargetLineNode {
                 target: Target::from_actor(Some(d)),
                 color: LINE_GREEN,
+                tile: None,
             })
             .collect()
     }

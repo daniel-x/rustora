@@ -1,24 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) The rustora authors. Ported from OpenRA, Copyright (c) The OpenRA Developers and Contributors.
 
-//! Port of `Traits/Minelayer.cs`, `Activities/LayMines.cs` and `Traits/Mine.cs`. The minefield order generator
-//! and `INotifyMineLaying` (no RA implementer) are left out.
+//! Port of `Traits/Minelayer.cs`, `Activities/LayMines.cs` and `Traits/Mine.cs`. The client holds the
+//! `MinefieldOrderGenerator`. `INotifyMineLaying` (no RA implementer) is left out.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use rustora_core::fieldloader::Color;
 use rustora_core::hash::IndexSet;
 use rustora_core::world_types::{CPos, WDist};
 use rustora_derive::FieldLoad;
-use rustora_engine::activity::{Activity, ActivityBase, ActivityRef, for_each_activity};
+use rustora_engine::activity::{Activity, ActivityBase, ActivityRef, LINE_CRIMSON, LINE_GREEN, TargetLineNode, for_each_activity};
 use rustora_engine::actor::ActorRef;
 use rustora_engine::actor_init::{ActorInits, LocationInit, OwnerInit};
 use rustora_engine::bitset::BitSet;
 use rustora_engine::order::Order;
 use rustora_engine::player::PlayerRelationship;
 use rustora_engine::rules::TraitRegistry;
-use rustora_engine::target::Target;
+use rustora_engine::sequence::Sequence;
+use rustora_engine::target::{Target, TargetType};
+use rustora_engine::traits::subcell::FULL_CELL;
 use rustora_engine::traits::*;
+use rustora_engine::world::World;
 use rustora_engine::{activity_common, info_impl, load_info, register_traits};
 
 use crate::activities::{MoveAdjacentTo, MoveCooldownHelper, Wait};
@@ -26,6 +30,7 @@ use crate::actor_map::WorldExt;
 use crate::interfaces::*;
 use crate::locomotor::BlockedByActor;
 use crate::mobile::Mobile;
+use crate::orders::{DeployOrderTargeter, IIssueDeployOrder, IIssueOrder, IOrderTargeter, TargetModifiers};
 use crate::resupply::{AmmoPool, RearmableInfo, Resupply};
 use crate::util;
 
@@ -44,9 +49,30 @@ pub struct MinelayerInfo {
     pub ammo_pool_name: String,
     pub minefield_depth: WDist,
     pub terrain_types: IndexSet<String>,
+    pub target_line_color: Color,
+    pub tile_valid_name: String,
+    pub tile_invalid_name: String,
+    pub tile_unknown_name: String,
+    pub deploy_cursor: String,
+    pub deploy_blocked_cursor: String,
+    pub ability_cursor: String,
     pub ammo_usage: i32,
     pub pre_lay_delay: i32,
     pub after_laying_delay: i32,
+}
+
+impl MinelayerInfo {
+    /// The sprite of the overlay sequence `name`, preferring the variant of the map's tileset.
+    pub fn overlay_tile(world: &World, name: &str) -> Rc<Sequence> {
+        let map = world.map();
+        let sequences = map.sequences();
+        let tileset_name = format!("{name}-{}", map.tileset.to_lowercase());
+        if sequences.has_sequence("overlay", &tileset_name) {
+            sequences.get_sequence("overlay", &tileset_name)
+        } else {
+            sequences.get_sequence("overlay", name)
+        }
+    }
 }
 
 impl Default for MinelayerInfo {
@@ -58,6 +84,13 @@ impl Default for MinelayerInfo {
             ammo_pool_name: "primary".into(),
             minefield_depth: WDist::new(1536),
             terrain_types: IndexSet::default(),
+            target_line_color: LINE_CRIMSON,
+            tile_valid_name: "build-valid".into(),
+            tile_invalid_name: "build-invalid".into(),
+            tile_unknown_name: "build-unknown".into(),
+            deploy_cursor: "deploy".into(),
+            deploy_blocked_cursor: "deploy-blocked".into(),
+            ability_cursor: "ability".into(),
             ammo_usage: 1,
             pre_lay_delay: 0,
             after_laying_delay: 20,
@@ -71,7 +104,7 @@ pub struct Minelayer {
     minefield_start: Cell<CPos>,
 }
 
-register_traits!(Minelayer: rustora_engine::sound::IOrderVoice, IResolveOrder, crate::orders::IIssueDeployOrder, ISync, ITick);
+register_traits!(Minelayer: rustora_engine::sound::IOrderVoice, IIssueOrder, IResolveOrder, IIssueDeployOrder, ISync, ITick);
 info_impl!(MinelayerInfo => |info, _| Some(Rc::new(Minelayer { info, minefield_start: Cell::new(CPos::ZERO) })));
 
 impl ISync for Minelayer {
@@ -91,7 +124,7 @@ impl Minelayer {
 }
 
 /// `Minelayer.GetMinefieldCells`, with the single precision math of `float2`.
-fn get_minefield_cells(start: CPos, end: CPos, depth: WDist) -> Vec<CPos> {
+pub fn get_minefield_cells(start: CPos, end: CPos, depth: WDist) -> Vec<CPos> {
     let (min_x, min_y) = (start.x().min(end.x()), start.y().min(end.y()));
     let (max_x, max_y) = (start.x().max(end.x()), start.y().max(end.y()));
     let p = end - start;
@@ -115,10 +148,93 @@ fn get_minefield_cells(start: CPos, end: CPos, depth: WDist) -> Vec<CPos> {
     out
 }
 
-impl crate::orders::IIssueDeployOrder for Minelayer {
+impl Minelayer {
+    fn place_mine_order(self_: &ActorRef, queued: bool) -> Order {
+        let target = Target::from_cell(&self_.world(), self_.location(), FULL_CELL);
+        Order::new("PlaceMine", Some(self_.clone()), target, queued)
+    }
+}
+
+impl IIssueOrder for Minelayer {
+    fn orders(&self, self_: &ActorRef) -> Vec<Box<dyn IOrderTargeter>> {
+        let cursor = if self.is_cell_acceptable(self_, self_.location()) {
+            &self.info.deploy_cursor
+        } else {
+            &self.info.deploy_blocked_cursor
+        }
+        .clone();
+        vec![
+            Box::new(BeginMinefieldOrderTargeter {
+                cursor: self.info.ability_cursor.clone(),
+                is_queued: Cell::new(false),
+            }),
+            Box::new(DeployOrderTargeter::new("PlaceMine", 5, Box::new(move || cursor.clone()))),
+        ]
+    }
+
+    /// `IssueOrder`. `BeginMinefield` makes the client switch to its `MinefieldOrderGenerator`.
+    fn issue_order(&self, self_: &ActorRef, order: &dyn IOrderTargeter, target: &Target, queued: bool) -> Option<Order> {
+        match order.order_id() {
+            "BeginMinefield" => {
+                let w = self_.world();
+                let start = w.map().cell_containing(target.center_position());
+                Some(Order::new(
+                    "BeginMinefield",
+                    Some(self_.clone()),
+                    Target::from_cell(&w, start, FULL_CELL),
+                    queued,
+                ))
+            }
+            "PlaceMine" => Some(Self::place_mine_order(self_, queued)),
+            _ => None,
+        }
+    }
+}
+
+/// `BeginMinefieldOrderTargeter`: force attack on terrain starts a minefield.
+struct BeginMinefieldOrderTargeter {
+    cursor: String,
+    is_queued: Cell<bool>,
+}
+
+impl IOrderTargeter for BeginMinefieldOrderTargeter {
+    fn order_id(&self) -> &str {
+        "BeginMinefield"
+    }
+
+    fn order_priority(&self) -> i32 {
+        5
+    }
+
+    fn can_target(&self, self_: &ActorRef, target: &Target, modifiers: &mut TargetModifiers, cursor: &mut Option<String>) -> bool {
+        if target.target_type() != TargetType::Terrain {
+            return false;
+        }
+        let w = self_.world();
+        if !w.map().contains(w.map().cell_containing(target.center_position())) {
+            return false;
+        }
+        *cursor = Some(self.cursor.clone());
+        self.is_queued.set(modifiers.has_modifier(TargetModifiers::FORCE_QUEUE));
+        modifiers.has_modifier(TargetModifiers::FORCE_ATTACK)
+    }
+
+    fn is_queued(&self) -> bool {
+        self.is_queued.get()
+    }
+
+    fn target_overrides_selection(&self, _: &ActorRef, _: &Target, _: &[ActorRef], _: CPos, _: TargetModifiers) -> bool {
+        true
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl IIssueDeployOrder for Minelayer {
     fn issue_deploy_order(&self, self_: &ActorRef, queued: bool) -> Option<Order> {
-        let target = Target::from_cell(&self_.world(), self_.location(), rustora_engine::traits::subcell::FULL_CELL);
-        Some(Order::new("PlaceMine", Some(self_.clone()), target, queued))
+        Some(Self::place_mine_order(self_, queued))
     }
 
     fn can_issue_deploy_order(&self, self_: &ActorRef, _queued: bool) -> bool {
@@ -160,6 +276,7 @@ impl IResolveOrder for Minelayer {
                     .collect();
                 minefield.sort_by_key(|&c| (c - start).length_squared());
                 self_.queue_activity_queued(order.queued, LayMines::new(self_, Some(minefield)));
+                crate::target_lines::show_target_lines(self_);
             }
         }
     }
@@ -192,6 +309,9 @@ pub struct LayMines {
     helper: MoveCooldownHelper,
     minefield: RefCell<Option<Vec<CPos>>>,
     laying_mine: Cell<bool>,
+    /// `returnToBase` and `rearmTarget`: the rearm actor while the children move there. Only target lines read it.
+    #[persist(skip)]
+    return_to_base: RefCell<Option<ActorRef>>,
 }
 
 impl LayMines {
@@ -209,6 +329,7 @@ impl LayMines {
             helper,
             minefield: RefCell::new(minefield),
             laying_mine: Cell::new(false),
+            return_to_base: RefCell::new(None),
         })
     }
 
@@ -293,6 +414,7 @@ impl Activity for LayMines {
     }
 
     fn tick(&self, self_: &ActorRef) -> bool {
+        *self.return_to_base.borrow_mut() = None;
         if self.base.is_canceling() {
             return true;
         }
@@ -333,6 +455,7 @@ impl Activity for LayMines {
                     false,
                 ));
                 self.base.queue_child(Resupply::new(self_, &rearm_target, WDist::new(512), false));
+                *self.return_to_base.borrow_mut() = Some(rearm_target);
                 return false;
             }
             if !self.start_laying_mine() {
@@ -354,6 +477,39 @@ impl Activity for LayMines {
             return false;
         }
         true
+    }
+
+    fn target_line_nodes(&self, self_: &ActorRef) -> Vec<TargetLineNode> {
+        let mut out = Vec::new();
+        if let Some(rearm_target) = self.return_to_base.borrow().as_ref() {
+            out.push(TargetLineNode {
+                target: Target::from_actor(Some(rearm_target)),
+                color: LINE_GREEN,
+                tile: None,
+            });
+        }
+        let minefield = self.minefield.borrow();
+        let Some(minefield) = minefield.as_ref().filter(|m| !m.is_empty()) else {
+            return out;
+        };
+        let w = self_.world();
+        let color = self.minelayer.info.target_line_color;
+        if let Some(next) = self.next_valid_cell(self_) {
+            out.push(TargetLineNode {
+                target: Target::from_cell(&w, next, FULL_CELL),
+                color,
+                tile: None,
+            });
+        }
+        if minefield.len() > 1 {
+            let tile = MinelayerInfo::overlay_tile(&w, &self.minelayer.info.tile_valid_name);
+            out.extend(minefield.iter().map(|&c| TargetLineNode {
+                target: Target::from_cell(&w, c, FULL_CELL),
+                color,
+                tile: Some(tile.clone()),
+            }));
+        }
+        out
     }
 }
 

@@ -299,6 +299,7 @@ impl Activity for Drag {
         vec![TargetLineNode {
             target: Target::from_pos(self.end),
             color: LINE_GREEN,
+            tile: None,
         }]
     }
 

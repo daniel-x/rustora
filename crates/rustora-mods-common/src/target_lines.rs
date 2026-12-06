@@ -30,6 +30,7 @@ pub struct DrawLineToTargetInfo {
     pub queued_line_width: i32,
     pub marker_width: i32,
     pub queued_marker_width: i32,
+    pub palette: String,
 }
 
 impl Default for DrawLineToTargetInfo {
@@ -41,6 +42,7 @@ impl Default for DrawLineToTargetInfo {
             queued_line_width: 1,
             marker_width: 2,
             queued_marker_width: 2,
+            palette: "terrain".into(),
         }
     }
 }
@@ -91,7 +93,10 @@ impl DrawLineToTarget {
         let mut out: Vec<TargetLine> = Vec::new();
         let mut prev = self_.center_position();
         let nodes: Vec<TargetLineNode> = chain_target_line_nodes(self_.current_activity(), self_);
-        for n in nodes.into_iter().filter(|n| n.target.target_type() != TargetType::Invalid) {
+        for n in nodes
+            .into_iter()
+            .filter(|n| n.target.target_type() != TargetType::Invalid && n.tile.is_none())
+        {
             let to = n.target.center_position();
             let (line_width, marker_width) = if out.is_empty() {
                 (self.info.line_width, self.info.marker_width)
@@ -109,6 +114,15 @@ impl DrawLineToTarget {
         }
         out.reverse();
         out
+    }
+
+    /// `IRenderAboveShroud.RenderAboveShroud`: the tiles of the target line nodes, like a planned minefield.
+    pub fn tiles(&self, self_: &ActorRef) -> Vec<(WPos, Rc<rustora_engine::sequence::Sequence>)> {
+        chain_target_line_nodes(self_.current_activity(), self_)
+            .into_iter()
+            .filter(|n| n.target.target_type() != TargetType::Invalid)
+            .filter_map(|n| Some((n.target.center_position(), n.tile?)))
+            .collect()
     }
 }
 

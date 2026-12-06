@@ -76,6 +76,7 @@ impl WorldInteractionControllerWidget {
         let world_px = Self::world_px(ingame, (mi.x, mi.y));
         let cell = view_to_world(world_px);
         let orders = ingame.order_generator().order(ctx, cell, world_px, mi);
+        crate::minefield::begin_minefields(ingame, &orders);
         rustora_engine::sound::play_voice_for_orders(&orders);
         let mut flashed = false;
         for o in orders {

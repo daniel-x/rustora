@@ -868,13 +868,13 @@ impl ShellWorld {
         }
     }
 
-    fn prepare(&mut self, renderer: &mut Renderer, size: (u32, u32)) {
+    /// Builds the scene, with `overlay` drawn above the shroud.
+    fn prepare(&mut self, renderer: &mut Renderer, size: (u32, u32), overlay: &[rustora_engine::render::Renderable]) {
         let cam = self.camera(size);
         let read_file = self.read_file.clone();
         let world = &self.world;
         let scene = self.scene.get_or_insert_with(|| Scene::new(renderer, world, read_file));
         scene.min_zoom = self.viewport.borrow().min_zoom;
-        let overlay = self.ingame.as_ref().map_or_else(Vec::new, |i| i.order_generator_renderables());
         let viewer = self.ingame.as_ref().map_or_else(|| self.viewer.clone(), |i| i.render_player());
         let mut ingame_screen_map = self.ingame.as_ref().map(|i| i.screen_map.borrow_mut());
         let screen_map = match ingame_screen_map.as_deref_mut() {
@@ -882,7 +882,7 @@ impl ShellWorld {
             None => &mut self.screen_map,
         };
         let on_screen = scene.update_screen_map(renderer, world, &cam, screen_map);
-        self.quads = scene.build(renderer, world, viewer.as_ref(), &cam, &on_screen, &overlay);
+        self.quads = scene.build(renderer, world, viewer.as_ref(), &cam, &on_screen, overlay);
         self.passes = crate::scene::post_passes(world, scene.after_actors, scene.after_world, self.quads.len());
         if self.ingame.is_some() {
             screen_map.set_frozen(scene.frozen_mouse_bounds(renderer, world, viewer.as_ref(), &cam));
@@ -1856,11 +1856,18 @@ impl Client {
         }
         let loading = self.shell.as_ref().is_some_and(|s| s.world.is_loading_game_save());
         if let Some(shell) = self.shell.as_mut().filter(|_| !loading) {
+            let mut overlay = Vec::new();
             if let Some(ingame) = &shell.ingame {
                 ingame.last_mouse.set(self.ui.last_mouse);
+                overlay = ingame.order_generator_renderables();
+                overlay.extend(rustora_ui::annotations::target_line_tiles(
+                    ingame,
+                    &self.services.settings.borrow(),
+                    self.ui.modifiers.shift,
+                ));
             }
             let _sample = rustora_ui::perf::PerfSample::new("render_world");
-            shell.prepare(renderer, size);
+            shell.prepare(renderer, size, &overlay);
         }
         let _sample = rustora_ui::perf::PerfSample::new("render_widgets");
         self.list.clear();

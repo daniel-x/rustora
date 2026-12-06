@@ -117,10 +117,11 @@ impl ActivityBase {
 }
 
 /// An actor activity. Override the hooks; `base()` returns the embedded [`ActivityBase`].
-/// `TargetLineNode`, without the tile of a planned minefield.
+/// `TargetLineNode`. A node with a `tile` draws the tile at the target instead of a line to it.
 pub struct TargetLineNode {
     pub target: Target,
     pub color: Color,
+    pub tile: Option<Rc<crate::sequence::Sequence>>,
 }
 
 pub const LINE_GREEN: Color = Color::from_argb(255, 0x00, 0x80, 0x00);
@@ -177,7 +178,7 @@ pub trait Activity: Any + crate::persist::PersistDyn {
     /// `TargetLineNodes`.
     fn target_line_nodes(&self, self_: &ActorRef) -> Vec<TargetLineNode> {
         match (self.base().target_line_color.get(), self.target_line_target(self_)) {
-            (Some(color), Some(target)) => vec![TargetLineNode { target, color }],
+            (Some(color), Some(target)) => vec![TargetLineNode { target, color, tile: None }],
             _ => Vec::new(),
         }
     }

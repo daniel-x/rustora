@@ -89,6 +89,10 @@ pub trait OrderGenerator {
         false
     }
     fn selection_changed(&self, _ctx: &OrderContext) {}
+    /// `MinefieldOrderGenerator.AddMinelayer`: false if this is not a minefield generator.
+    fn add_minelayer(&self, _minelayer: &ActorRef) -> bool {
+        false
+    }
     /// `Render`, `RenderAboveShroud` and `RenderAnnotations`, drawn in screen pixels over the world.
     fn draw(&self, _ctx: &OrderContext, _dc: &mut crate::draw::DrawContext, _viewport: &crate::viewport::Viewport) {}
     /// `RenderAboveShroud`, in the order given: the scene does not sort these.

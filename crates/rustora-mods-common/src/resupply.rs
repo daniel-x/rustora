@@ -761,6 +761,7 @@ impl Activity for Resupply {
         vec![TargetLineNode {
             target: self.host.clone(),
             color: LINE_GREEN,
+            tile: None,
         }]
     }
 

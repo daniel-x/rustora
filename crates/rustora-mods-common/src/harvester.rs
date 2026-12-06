@@ -1587,11 +1587,13 @@ impl Activity for FindAndDeliverResources {
             out.push(TargetLineNode {
                 target: Target::from_cell(&self_.world(), location, 0),
                 color: LINE_CRIMSON,
+                tile: None,
             });
         } else if let Some(host) = self_.trait_or_default::<DockClientManager>().and_then(|m| m.reserved_host_actor()) {
             out.push(TargetLineNode {
                 target: Target::from_actor(Some(&host)),
                 color: LINE_GREEN,
+                tile: None,
             });
         }
         out
@@ -1712,6 +1714,7 @@ impl Activity for HarvestResource {
         vec![TargetLineNode {
             target: Target::from_cell(&self_.world(), self.target_cell, 0),
             color: LINE_CRIMSON,
+            tile: None,
         }]
     }
 
@@ -1826,6 +1829,7 @@ impl Activity for MoveToDock {
             .map(|h| TargetLineNode {
                 target: Target::from_actor(Some(h)),
                 color: LINE_GREEN,
+                tile: None,
             })
             .collect()
     }
@@ -1968,6 +1972,7 @@ impl Activity for GenericDockSequence {
         vec![TargetLineNode {
             target: Target::from_actor(Some(&self.dock_host_actor)),
             color: LINE_GREEN,
+            tile: None,
         }]
     }
 

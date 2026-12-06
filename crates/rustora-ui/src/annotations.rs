@@ -12,6 +12,7 @@ use rustora_core::world_types::{WAngle, WPos, WRot, WVec};
 use rustora_engine::actor::ActorRef;
 use rustora_engine::damage::DamageState;
 use rustora_engine::player::PlayerRef;
+use rustora_engine::render::{PaletteRef, Renderable, SpriteRenderable};
 use rustora_engine::traits::{IHealth, ISelectionBar};
 use rustora_engine::world::WorldType;
 use rustora_mods_common::decorations::{AnnotationCircle, DecorationLabel, IDecoration, IRenderCircles};
@@ -56,8 +57,7 @@ fn draw_target_lines(dc: &mut DrawContext, ingame: &Ingame, settings: &Settings,
         if automatic && !previous.contains(&a.id) {
             line.show(a);
         }
-        let allied = a.with_owner(|owner_| owner_.is_allied_with(ingame.world.sound.local_player().as_deref()));
-        if !lines_enabled || !allied || !(force || (automatic && line.within_lifetime())) {
+        if !shows_target_lines(ingame, settings, force, a, &line) {
             continue;
         }
         for l in line.lines(a) {
@@ -74,6 +74,43 @@ fn draw_target_lines(dc: &mut DrawContext, ingame: &Ingame, settings: &Settings,
             }
         }
     }
+}
+
+/// `DrawLineToTarget.ShouldRender` of a selected actor.
+fn shows_target_lines(ingame: &Ingame, settings: &Settings, force: bool, a: &ActorRef, line: &DrawLineToTarget) -> bool {
+    let automatic = settings.game.target_lines == TargetLinesType::Automatic;
+    let allied = a.with_owner(|owner_| owner_.is_allied_with(ingame.world.sound.local_player().as_deref()));
+    settings.game.target_lines != TargetLinesType::Disabled && allied && (force || (automatic && line.within_lifetime()))
+}
+
+/// `DrawLineToTarget.RenderAboveShroud` of the selected actors: the tiles of their target lines.
+pub fn target_line_tiles(ingame: &Ingame, settings: &Settings, shift: bool) -> Vec<Renderable> {
+    let force = shift || ingame.order_generator().is_force_modifiers();
+    let mut out = Vec::new();
+    for a in ingame.selection.actors() {
+        let Some(line) = a.trait_or_default::<DrawLineToTarget>() else {
+            continue;
+        };
+        if !shows_target_lines(ingame, settings, force, &a, &line) {
+            continue;
+        }
+        let palette = PaletteRef::named(&line.info.palette);
+        out.extend(line.tiles(&a).into_iter().map(|(pos, sequence)| {
+            Renderable::Sprite(SpriteRenderable {
+                sequence,
+                frame: 0,
+                facing: WAngle::default(),
+                pos,
+                offset: WVec::ZERO,
+                z_offset: -511,
+                palette,
+                alpha: 1.0,
+                replace_color: None,
+                is_decoration: true,
+            })
+        }));
+    }
+    out
 }
 
 /// `TargetLineRenderable.Render`: the line and a marker at both ends.

@@ -20,6 +20,7 @@ pub mod load_screen;
 pub mod loader;
 pub mod logic;
 pub mod map_repository;
+pub mod minefield;
 pub mod music;
 pub mod net;
 pub mod orders;

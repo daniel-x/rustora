@@ -1032,6 +1032,7 @@ impl Activity for DetonationSequence {
         vec![TargetLineNode {
             target: self.target.borrow().clone(),
             color: LINE_CRIMSON,
+            tile: None,
         }]
     }
 
