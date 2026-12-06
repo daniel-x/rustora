@@ -1132,6 +1132,42 @@ fn advertising_posts_the_game_and_its_changes() {
 }
 
 #[test]
+fn the_dummy_player_greets_the_first_human_and_returns_to_an_empty_lobby() {
+    let Some(engine) = engine_dir() else { return };
+    let (url, requests) = start_http_stub(String::new());
+    let server = start_server(&engine, &["--advertise-online", "--server-advertise-url", &url, "--dummy-player"]);
+    let timeout = Duration::from_secs(60);
+    let (_, body) = requests.recv_timeout(timeout).unwrap();
+    assert!(body.contains("\tName: Dummy\n"), "{body}");
+    let mut c = TestClient::connect(server.port);
+    let mut saw_dummy = false;
+    assert!(c.pump(VERSION, |c| {
+        saw_dummy |= c.lobby.clients.iter().any(|x| x.name.as_deref() == Some("Dummy"));
+        c.got("hf!") && c.got_with("notification-lobby-disconnected", "Dummy")
+    }));
+    assert!(saw_dummy);
+    assert!(c.pump(VERSION, |c| c.joined()
+        && c.lobby.clients.iter().all(|x| x.name.as_deref() != Some("Dummy"))));
+    let name = format!("Player{}", c.index);
+    let deadline = Instant::now() + timeout;
+    loop {
+        let (_, body) = requests.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+        if body.contains(&name) {
+            assert!(!body.contains("Dummy"), "{body}");
+            break;
+        }
+    }
+    drop(c);
+    loop {
+        let (_, body) = requests.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+        if !body.contains(&name) {
+            assert!(body.contains("\tName: Dummy\n"), "{body}");
+            break;
+        }
+    }
+}
+
+#[test]
 fn servers_are_silent_towards_the_master_server_by_default() {
     let Some(engine) = engine_dir() else { return };
     let (url, requests) = start_http_stub(String::new());

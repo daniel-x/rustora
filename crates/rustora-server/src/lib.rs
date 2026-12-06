@@ -6,6 +6,7 @@
 pub mod auth;
 pub mod connection;
 pub mod datagrams;
+pub mod dummy;
 pub mod forensics;
 pub mod geoip;
 mod initial_lobby;

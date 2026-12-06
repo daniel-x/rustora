@@ -163,6 +163,10 @@ impl Server {
         let lobby = &self.lobby;
         let open_slots = lobby.slots.values().filter(|s| !s.closed).count() as i32;
         let bots = lobby.clients.iter().filter(|c| c.is_bot()).count() as i32;
+        let mut clients: Vec<GameClient> = lobby.clients.iter().map(GameClient::from_client).collect();
+        if self.dummy_present() {
+            clients.push(GameClient::from_client(&self.dummy_client(0, lobby)));
+        }
         GameServer {
             name: Some(self.settings.name.clone()),
             address: Some(format!("0.0.0.0:{}", self.settings.listen_port)),
@@ -176,7 +180,7 @@ impl Server {
             mod_icon32: Some(manifest.metadata.web_icon32.clone()),
             protected: !self.settings.password.is_empty(),
             authentication: self.authentication_required(),
-            clients: lobby.clients.iter().map(GameClient::from_client).collect(),
+            clients,
             disabled_spawn_points: lobby.disabled_spawn_points.iter().copied().collect(),
             ..Default::default()
         }

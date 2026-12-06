@@ -114,6 +114,8 @@ pub struct ServerSettings {
     /// rustora: PEM files of the WebTransport certificate chain and its key, which a certificate authority signed.
     /// Without them the server uses a self-signed certificate that clients pin by its hash.
     pub web_transport_certificate: Option<(PathBuf, PathBuf)>,
+    /// rustora: a lobby without human players shows the virtual player Dummy to the master server, see `dummy`.
+    pub dummy_player: bool,
 }
 
 impl Default for ServerSettings {
@@ -151,6 +153,7 @@ impl Default for ServerSettings {
             idle_timeout: 30 * 60 * 1000,
             enable_web_transport: true,
             web_transport_certificate: None,
+            dummy_player: false,
         }
     }
 }
@@ -274,7 +277,7 @@ fn anonymize_ip(ip: IpAddr) -> Option<String> {
     Some(format!("{}.{}.{}.*", o[0], o[1], o[2]))
 }
 
-fn create_frame(client: i32, frame: i32, data: &[u8]) -> Vec<u8> {
+pub(crate) fn create_frame(client: i32, frame: i32, data: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(data.len() + 12);
     v.extend_from_slice(&(data.len() as i32 + 4).to_le_bytes());
     v.extend_from_slice(&client.to_le_bytes());
@@ -1098,6 +1101,7 @@ impl Server {
     }
 
     fn complete_connection(&mut self, player_index: i32, mut client: Client) {
+        let greet = self.dummy_present();
         client.slot = self.lobby.first_empty_slot();
         client.is_admin = !self.lobby.clients.iter().any(|c| c.is_admin);
         if client.is_observer() && !self.lobby.global_settings.allow_spectators {
@@ -1130,6 +1134,9 @@ impl Server {
         self.apply_initial_lobby(player_index);
         self.sync_lobby_info();
         self.send_fluent_message("notification-joined", &[("player", (&name).into())]);
+        if greet {
+            self.dummy_greet(player_index);
+        }
 
         if self.is_independent() {
             let motd_file = self.settings.support_dir.join("motd.txt");
@@ -1155,7 +1162,7 @@ impl Server {
 
     /// `DispatchFrameToClient`: drops the client if sending fails. The in-game frames of a WebTransport client that
     /// switched to datagrams go to its datagram queue instead.
-    fn dispatch_frame_to_client(&mut self, player_index: i32, frame: Vec<u8>) {
+    pub(crate) fn dispatch_frame_to_client(&mut self, player_index: i32, frame: Vec<u8>) {
         if let Some(d) = self.conn_mut(player_index).and_then(|c| c.datagrams.as_mut()).filter(|d| d.active)
             && let Some((from, number, data)) = split_frame(&frame).filter(|(_, number, _)| *number != 0)
         {
