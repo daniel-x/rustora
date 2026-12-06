@@ -337,10 +337,14 @@ impl LiveLatency {
         self.quality().map_or("Unknown", ConnectionQuality::name).to_string()
     }
 
-    /// The latency in milliseconds for the narrow space of the lobby row, at most "999+".
+    /// The latency for the narrow space of the lobby row: milliseconds below one second, then rounded seconds up to
+    /// "9s", then "9s+".
     fn short_text(&self) -> String {
-        self.milliseconds()
-            .map_or_else(String::new, |ms| if ms > 999 { "999+".to_string() } else { ms.to_string() })
+        self.milliseconds().map_or_else(String::new, |ms| match ms {
+            ..1000 => ms.to_string(),
+            1000..9500 => format!("{}s", (ms + 500) / 1000),
+            _ => "9s+".to_string(),
+        })
     }
 }
 
@@ -1370,7 +1374,7 @@ mod tests {
     }
 
     /// The latency in the row of a non-editable player: the color block until a rustora server sends the latency,
-    /// then the milliseconds in the quality color, at most "999+", with the tooltip region over them.
+    /// then the milliseconds or seconds in the quality color, with the tooltip region over them.
     #[test]
     fn latency_shows_milliseconds_when_known() {
         for game in ["common", "cnc"] {
@@ -1406,8 +1410,10 @@ mod tests {
             assert_eq!(text(&ui), "312");
             let color = ui.label(ping).get_color.clone().expect("color")();
             assert_eq!(color, rustora_core::fieldloader::Color::from_argb(255, 255, 165, 0));
-            net.borrow_mut().latencies.insert(3, 1250);
-            assert_eq!(text(&ui), "999+");
+            for (ms, expected) in [(999, "999"), (1000, "1s"), (1499, "1s"), (1500, "2s"), (9499, "9s"), (9500, "9s+")] {
+                net.borrow_mut().latencies.insert(3, ms);
+                assert_eq!(text(&ui), expected);
+            }
             let (region, ping) = (ui.node(ui.child(row, "LATENCY_REGION")).bounds, ui.node(ping).bounds);
             assert_eq!((region.x, region.x + region.w), (ping.x, ping.x + ping.w), "{game}");
         }
