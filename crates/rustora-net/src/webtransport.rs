@@ -205,7 +205,7 @@ async fn accept_session(incoming: wtransport::endpoint::IncomingSession, id: u64
     let Ok(request) = incoming.await else {
         return;
     };
-    let remote = request.remote_address();
+    let remote = canonical(request.remote_address());
     let Ok(connection) = request.accept().await else {
         return;
     };
@@ -224,6 +224,11 @@ async fn accept_session(incoming: wtransport::endpoint::IncomingSession, id: u64
     };
     let datagrams = DatagramLink { connection };
     handler.session(id, Session { stream, datagrams, remote });
+}
+
+/// `remote` with an IPv4-mapped IPv6 address as IPv4, the way the dual-stack UDP socket reports IPv4 peers.
+fn canonical(remote: SocketAddr) -> SocketAddr {
+    SocketAddr::new(remote.ip().to_canonical(), remote.port())
 }
 
 /// The WebTransport side of a server: accepts sessions on the UDP port with the number of the TCP port.

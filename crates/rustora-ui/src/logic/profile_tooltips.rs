@@ -99,17 +99,15 @@ struct RegisteredTooltip {
 impl RegisteredTooltip {
     /// Adds the rows with the location and the address right below the message, with its left margin.
     fn add_address(&mut self, ui: &mut Ui) {
-        if self.client.location.is_none() && self.client.anonymized_ip_address.is_none() {
+        let location = crate::geoip::client_location(&self.client);
+        if location.is_none() && self.client.anonymized_ip_address.is_none() {
             return;
         }
         let address = ui.load_widget("PLAYER_PROFILE_ADDRESS_INSERT", Some(self.header), &WidgetArgs::default());
         let margin = ui.node(self.message_label).bounds.x;
         ui.node_mut(address).bounds.y = ui.node(self.message_header).bounds.y + ui.node(self.message_label).bounds.bottom();
         let mut height = 0;
-        let rows = [
-            ("LOCATION", self.client.location.clone()),
-            ("IP", self.client.anonymized_ip_address.clone()),
-        ];
+        let rows = [("LOCATION", location), ("IP", self.client.anonymized_ip_address.clone())];
         for (name, text) in rows {
             let label = ui.child(address, name);
             let Some(text) = text else {

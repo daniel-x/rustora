@@ -13,6 +13,7 @@ pub mod cursor;
 pub mod draw;
 pub mod fluent;
 pub mod font;
+pub mod geoip;
 pub mod hotkeys;
 pub mod input;
 pub mod links;

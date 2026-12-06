@@ -9,6 +9,7 @@ pub mod compact;
 pub mod extensions;
 pub mod game_save;
 pub mod game_server;
+pub mod geoip;
 pub mod handshake;
 pub mod irc;
 pub mod irc_games;

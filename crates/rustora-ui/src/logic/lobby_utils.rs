@@ -1301,10 +1301,10 @@ pub fn anonymous_profile_tooltip(ui: &mut Ui, widget: WidgetId, args: &WidgetArg
     let ip_label = ui.child(widget, "IP");
     let admin = ui.child(widget, "GAME_ADMIN");
     let location_height = ui.node(location_label).bounds.h;
-    if let Some(location) = client.location.as_deref() {
+    if let Some(location) = crate::geoip::client_location(&client) {
         let font = ui.label(location_label).font.clone();
         let width = ui.node(widget).bounds.w - 2 * ui.node(location_label).bounds.x;
-        let location = ui.truncate_text(&font, location, width);
+        let location = ui.truncate_text(&font, &location, width);
         ui.set_visible_fn(location_label, || true);
         set_label_text(ui, location_label, location);
         ui.node_mut(widget).bounds.h += location_height;

@@ -34,12 +34,12 @@ use crate::auth::{PlayerProfile, check_profile};
 use crate::connection::{ClientOrigin, Connection, Event, run_time};
 use crate::datagrams::DatagramState;
 use crate::forensics::{Forensics, MAX_CAPTURE_BYTES, frame_bytes, log_malformed, save_capture};
-use crate::geoip::{self, GeoIp};
 use crate::master_server::MasterServerPinger;
 use crate::mod_info::{MAP_STATUS_UNSAFE_CUSTOM_RULES, MapInfo, ServerMod};
 use crate::nat::PortForward;
 use crate::order_buffer::OrderBuffer;
 use crate::vote_kick::VoteKickTracker;
+use rustora_net::geoip::{self, GeoIp};
 
 const PING_INTERVAL: u64 = 5000;
 const CONN_REPORT_INTERVAL: u64 = 20000;

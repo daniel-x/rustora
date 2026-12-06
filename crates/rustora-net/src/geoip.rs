@@ -118,6 +118,14 @@ impl GeoIp {
             None
         })
     }
+
+    /// rustora addition: the country of the anonymized address `a.b.c.*` of `Session.AnonymizeIP`, looked up as
+    /// `a.b.c.0`.
+    pub fn lookup_anonymized_country(&self, anonymized: &str) -> Option<String> {
+        let network = anonymized.strip_suffix(".*")?;
+        let ip = format!("{network}.0").parse::<std::net::Ipv4Addr>().ok()?;
+        self.lookup_country(IpAddr::V4(ip))
+    }
 }
 
 #[cfg(test)]
@@ -145,5 +153,7 @@ mod tests {
             Some("United States of America")
         );
         assert_eq!(db.lookup_country("::ffff:8.8.8.8".parse().unwrap()), None);
+        assert_eq!(db.lookup_anonymized_country("8.8.8.*").as_deref(), Some("United States of America"));
+        assert_eq!(db.lookup_anonymized_country("8.8.8.8"), None);
     }
 }
