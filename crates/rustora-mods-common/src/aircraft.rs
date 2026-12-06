@@ -235,6 +235,7 @@ pub struct Aircraft {
 register_traits!(
     Aircraft: ITick,
     crate::orders::IIssueOrder,
+    crate::orders::IIssueDeployOrder,
     ISync,
     IFacing,
     IOccupySpace,
@@ -2424,6 +2425,19 @@ impl Activity for ReturnToBase {
         }
         self.base.queue_child(Fly::new(self_, Target::from_actor(Some(&dest))));
         true
+    }
+}
+
+impl crate::orders::IIssueDeployOrder for Aircraft {
+    fn issue_deploy_order(&self, self_: &ActorRef, queued: bool) -> Option<Order> {
+        if self.is_trait_disabled() || self.rearmable().is_none_or(|r| r.info.rearm_actors.is_empty()) {
+            return None;
+        }
+        Some(Order::new("ReturnToBase", Some(self_.clone()), Target::Invalid, queued))
+    }
+
+    fn can_issue_deploy_order(&self, _self_: &ActorRef, _queued: bool) -> bool {
+        self.rearmable().is_some_and(|r| !r.info.rearm_actors.is_empty())
     }
 }
 

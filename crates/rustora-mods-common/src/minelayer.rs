@@ -71,7 +71,7 @@ pub struct Minelayer {
     minefield_start: Cell<CPos>,
 }
 
-register_traits!(Minelayer: rustora_engine::sound::IOrderVoice, IResolveOrder, ISync, ITick);
+register_traits!(Minelayer: rustora_engine::sound::IOrderVoice, IResolveOrder, crate::orders::IIssueDeployOrder, ISync, ITick);
 info_impl!(MinelayerInfo => |info, _| Some(Rc::new(Minelayer { info, minefield_start: Cell::new(CPos::ZERO) })));
 
 impl ISync for Minelayer {
@@ -113,6 +113,17 @@ fn get_minefield_cells(start: CPos, end: CPos, depth: WDist) -> Vec<CPos> {
         }
     }
     out
+}
+
+impl crate::orders::IIssueDeployOrder for Minelayer {
+    fn issue_deploy_order(&self, self_: &ActorRef, queued: bool) -> Option<Order> {
+        let target = Target::from_cell(&self_.world(), self_.location(), rustora_engine::traits::subcell::FULL_CELL);
+        Some(Order::new("PlaceMine", Some(self_.clone()), target, queued))
+    }
+
+    fn can_issue_deploy_order(&self, self_: &ActorRef, _queued: bool) -> bool {
+        self.is_cell_acceptable(self_, self_.location())
+    }
 }
 
 impl IResolveOrder for Minelayer {
