@@ -264,8 +264,11 @@ pub fn normalize_sequence(anim: &Animation, state: DamageState, sequence: &str) 
     sequence.to_string()
 }
 
-/// `Actor.GetDamageState`.
+/// `Actor.GetDamageState`: `DEAD` for a disposed actor.
 pub fn get_damage_state(a: &ActorRef) -> DamageState {
+    if a.disposed() {
+        return DamageState::DEAD;
+    }
     a.trait_or_default::<dyn IHealth>()
         .map_or(DamageState::UNDAMAGED, |h| h.damage_state())
 }

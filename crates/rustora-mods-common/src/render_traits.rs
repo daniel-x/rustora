@@ -990,6 +990,7 @@ impl Default for WithResupplyAnimationInfo {
 #[derive(rustora_engine::persist::Persist)]
 pub struct WithResupplyAnimation {
     info: Rc<WithResupplyAnimationInfo>,
+    wsb: Rc<WithSpriteBody>,
     state: ConditionalState,
     anim_playing: Cell<bool>,
     repairing: Cell<bool>,
@@ -997,7 +998,8 @@ pub struct WithResupplyAnimation {
 }
 
 register_traits!(WithResupplyAnimation: INotifyResupply, ITick, INotifyCreated, IObservesVariables, IDisabledTrait, ISync);
-info_impl!(WithResupplyAnimationInfo => |info, _init| Some(Rc::new(WithResupplyAnimation {
+info_impl!(WithResupplyAnimationInfo => |info, init| Some(Rc::new(WithResupplyAnimation {
+    wsb: body_named(&init.self_, &info.body),
     state: ConditionalState::new(&info.base),
     anim_playing: Cell::new(false),
     repairing: Cell::new(false),
@@ -1014,7 +1016,7 @@ impl ConditionalHooks for WithResupplyAnimation {
         self.repairing.set(false);
         self.rearming.set(false);
         self.anim_playing.set(false);
-        body_named(self_, &self.info.body).cancel_custom_animation(self_);
+        self.wsb.cancel_custom_animation(self_);
     }
 }
 conditional_plumbing!(WithResupplyAnimation);
@@ -1033,10 +1035,10 @@ impl ITick for WithResupplyAnimation {
         let on = |s: &str| self.info.play_animation_on.iter().any(|t| t == s);
         let active = (self.repairing.get() && on("Repair")) || (self.rearming.get() && on("Rearm"));
         if !self.anim_playing.get() && active {
-            body_named(self_, &self.info.body).play_custom_animation_repeating(self_, &self.info.sequence);
+            self.wsb.play_custom_animation_repeating(self_, &self.info.sequence);
             self.anim_playing.set(true);
         } else if self.anim_playing.get() && !active {
-            body_named(self_, &self.info.body).cancel_custom_animation(self_);
+            self.wsb.cancel_custom_animation(self_);
             self.anim_playing.set(false);
         }
         self.repairing.set(false);
@@ -1338,14 +1340,15 @@ impl Default for WithTeslaChargeAnimationInfo {
 #[derive(rustora_engine::persist::Persist)]
 pub struct WithTeslaChargeAnimation {
     info: Rc<WithTeslaChargeAnimationInfo>,
+    wsb: Rc<WithSpriteBody>,
 }
 
 register_traits!(WithTeslaChargeAnimation: INotifyTeslaCharging);
-info_impl!(WithTeslaChargeAnimationInfo => |info, _init| Some(Rc::new(WithTeslaChargeAnimation { info })));
+info_impl!(WithTeslaChargeAnimationInfo => |info, init| Some(Rc::new(WithTeslaChargeAnimation { wsb: body_named(&init.self_, &info.body), info })));
 
 impl INotifyTeslaCharging for WithTeslaChargeAnimation {
     fn charging(&self, self_: &ActorRef, _target: &Target) {
-        body_named(self_, &self.info.body).play_custom_animation(self_, &self.info.charge_sequence, None);
+        self.wsb.play_custom_animation(self_, &self.info.charge_sequence, None);
     }
 }
 
@@ -1374,11 +1377,13 @@ impl Default for WithSupportPowerActivationAnimationInfo {
 #[derive(rustora_engine::persist::Persist)]
 pub struct WithSupportPowerActivationAnimation {
     info: Rc<WithSupportPowerActivationAnimationInfo>,
+    wsb: Rc<WithSpriteBody>,
     state: ConditionalState,
 }
 
 register_traits!(WithSupportPowerActivationAnimation: INotifySupportPower, INotifyCreated, IObservesVariables, IDisabledTrait, ISync);
-info_impl!(WithSupportPowerActivationAnimationInfo => |info, _init| Some(Rc::new(WithSupportPowerActivationAnimation {
+info_impl!(WithSupportPowerActivationAnimationInfo => |info, init| Some(Rc::new(WithSupportPowerActivationAnimation {
+    wsb: body_named(&init.self_, &info.body),
     state: ConditionalState::new(&info.base),
     info,
 })));
@@ -1389,7 +1394,7 @@ impl ConditionalHooks for WithSupportPowerActivationAnimation {
     }
 
     fn trait_disabled(&self, self_: &ActorRef) {
-        body_named(self_, &self.info.body).cancel_custom_animation(self_);
+        self.wsb.cancel_custom_animation(self_);
     }
 }
 conditional_plumbing!(WithSupportPowerActivationAnimation);
@@ -1405,7 +1410,7 @@ impl INotifySupportPower for WithSupportPowerActivationAnimation {
 
     fn activated(&self, self_: &ActorRef) {
         if !self.state.is_trait_disabled() {
-            body_named(self_, &self.info.body).play_custom_animation(self_, &self.info.sequence, None);
+            self.wsb.play_custom_animation(self_, &self.info.sequence, None);
         }
     }
 }
@@ -1438,11 +1443,12 @@ impl Default for WithLandingCraftAnimationInfo {
 #[derive(rustora_engine::persist::Persist)]
 pub struct WithLandingCraftAnimation {
     info: Rc<WithLandingCraftAnimationInfo>,
+    wsb: Rc<WithSpriteBody>,
     open: Cell<bool>,
 }
 
 register_traits!(WithLandingCraftAnimation: ITick);
-info_impl!(WithLandingCraftAnimationInfo => |info, _init| Some(Rc::new(WithLandingCraftAnimation { info, open: Cell::new(false) })));
+info_impl!(WithLandingCraftAnimationInfo => |info, init| Some(Rc::new(WithLandingCraftAnimation { wsb: body_named(&init.self_, &info.body), info, open: Cell::new(false) })));
 
 impl WithLandingCraftAnimation {
     fn should_be_open(&self, self_: &ActorRef) -> bool {
@@ -1461,7 +1467,7 @@ impl WithLandingCraftAnimation {
 
 impl ITick for WithLandingCraftAnimation {
     fn tick(&self, self_: &ActorRef) {
-        let body = body_named(self_, &self.info.body);
+        let body = &self.wsb;
         let anim = &body.default_animation;
         if self.should_be_open(self_) {
             if !self.open.get() && anim.has_sequence(&self.info.open_sequence) {
@@ -1594,6 +1600,7 @@ impl Default for WithIdleAnimationInfo {
 #[derive(rustora_engine::persist::Persist)]
 pub struct WithIdleAnimation {
     info: Rc<WithIdleAnimationInfo>,
+    wsb: Rc<WithSpriteBody>,
     state: ConditionalState,
     ticks: Cell<i32>,
 }
@@ -1602,7 +1609,7 @@ register_traits!(WithIdleAnimation: ITick, INotifyCreated, IObservesVariables, I
 info_impl!(WithIdleAnimationInfo => |info, init| {
     let w = init.world();
     let ticks = crate::util::random_in_range(&mut w.shared_random.borrow_mut(), &info.interval);
-    Some(Rc::new(WithIdleAnimation { state: ConditionalState::new(&info.base), ticks: Cell::new(ticks), info }))
+    Some(Rc::new(WithIdleAnimation { wsb: body_named(&init.self_, &info.body), state: ConditionalState::new(&info.base), ticks: Cell::new(ticks), info }))
 });
 conditional_plumbing!(WithIdleAnimation);
 
@@ -1612,7 +1619,7 @@ impl ConditionalHooks for WithIdleAnimation {
     }
 
     fn trait_disabled(&self, self_: &ActorRef) {
-        body_named(self_, &self.info.body).cancel_custom_animation(self_);
+        self.wsb.cancel_custom_animation(self_);
     }
 }
 
@@ -1632,7 +1639,7 @@ impl ITick for WithIdleAnimation {
             let w = self_.world();
             if !self.info.sequences.is_empty() {
                 let i = w.local_random.borrow_mut().next_max(self.info.sequences.len() as i32) as usize;
-                body_named(self_, &self.info.body).play_custom_animation(self_, &self.info.sequences[i], None);
+                self.wsb.play_custom_animation(self_, &self.info.sequences[i], None);
             }
             self.ticks
                 .set(crate::util::random_in_range(&mut w.shared_random.borrow_mut(), &self.info.interval));
@@ -1667,12 +1674,13 @@ impl Default for WithMoveAnimationInfo {
 #[derive(rustora_engine::persist::Persist)]
 pub struct WithMoveAnimation {
     info: Rc<WithMoveAnimationInfo>,
+    wsb: Rc<WithSpriteBody>,
     state: ConditionalState,
     valid_types: u8,
 }
 
 register_traits!(WithMoveAnimation: INotifyMoving, INotifyCreated, IObservesVariables, IDisabledTrait, ISync);
-info_impl!(WithMoveAnimationInfo => |info, _init| {
+info_impl!(WithMoveAnimationInfo => |info, init| {
     use crate::locomotor::movement_type;
     let valid_types = info.valid_movement_types.iter().fold(movement_type::NONE, |acc, t| {
         acc | match t.trim() {
@@ -1682,13 +1690,13 @@ info_impl!(WithMoveAnimationInfo => |info, _init| {
             _ => movement_type::NONE,
         }
     });
-    Some(Rc::new(WithMoveAnimation { state: ConditionalState::new(&info.base), valid_types, info }))
+    Some(Rc::new(WithMoveAnimation { wsb: body_named(&init.self_, &info.body), state: ConditionalState::new(&info.base), valid_types, info }))
 });
 conditional_plumbing!(WithMoveAnimation);
 
 impl WithMoveAnimation {
     fn update_animation(&self, self_: &ActorRef, types: u8) {
-        let body = body_named(self_, &self.info.body);
+        let body = &self.wsb;
         let play = !self.state.is_trait_disabled() && types & self.valid_types != 0;
         let current = body.default_animation.current_sequence().map(|s| s.name.clone());
         let playing = current.as_deref() == Some(self.info.move_sequence.as_str());
@@ -1772,12 +1780,14 @@ impl Default for WithAttackAnimationInfo {
 #[derive(rustora_engine::persist::Persist)]
 pub struct WithAttackAnimation {
     info: Rc<WithAttackAnimationInfo>,
+    wsb: Rc<WithSpriteBody>,
     state: ConditionalState,
     tick: Cell<i32>,
 }
 
 register_traits!(WithAttackAnimation: ITick, INotifyAttack, INotifyCreated, IObservesVariables, IDisabledTrait, ISync);
-info_impl!(WithAttackAnimationInfo => |info, _init| Some(Rc::new(WithAttackAnimation {
+info_impl!(WithAttackAnimationInfo => |info, init| Some(Rc::new(WithAttackAnimation {
+    wsb: body_named(&init.self_, &info.body),
     state: ConditionalState::new(&info.base),
     tick: Cell::new(0),
     info,
@@ -1786,7 +1796,7 @@ conditional_simple!(WithAttackAnimation);
 
 impl WithAttackAnimation {
     fn play(&self, self_: &ActorRef) {
-        let body = body_named(self_, &self.info.body);
+        let body = &self.wsb;
         if !self.state.is_trait_disabled()
             && !body.is_trait_disabled()
             && let Some(seq) = self.info.sequence.as_deref().filter(|s| !s.is_empty())
@@ -2033,11 +2043,13 @@ impl Default for WithDeliveryAnimationInfo {
 #[derive(rustora_engine::persist::Persist)]
 pub struct WithDeliveryAnimation {
     info: Rc<WithDeliveryAnimationInfo>,
+    wsb: Rc<WithSpriteBody>,
     state: ConditionalState,
 }
 
 register_traits!(WithDeliveryAnimation: INotifyDelivery, INotifyCreated, IObservesVariables, IDisabledTrait, ISync);
-info_impl!(WithDeliveryAnimationInfo => |info, _init| Some(Rc::new(WithDeliveryAnimation {
+info_impl!(WithDeliveryAnimationInfo => |info, init| Some(Rc::new(WithDeliveryAnimation {
+    wsb: body_named(&init.self_, &info.body),
     state: ConditionalState::new(&info.base),
     info,
 })));
@@ -2049,7 +2061,7 @@ impl ConditionalHooks for WithDeliveryAnimation {
     }
 
     fn trait_disabled(&self, self_: &ActorRef) {
-        body_named(self_, &self.info.body).cancel_custom_animation(self_);
+        self.wsb.cancel_custom_animation(self_);
     }
 }
 
@@ -2062,13 +2074,13 @@ impl INotifyCreated for WithDeliveryAnimation {
 impl INotifyDelivery for WithDeliveryAnimation {
     fn incoming_delivery(&self, self_: &ActorRef) {
         if !self.state.is_trait_disabled() {
-            body_named(self_, &self.info.body).play_custom_animation_repeating(self_, &self.info.active_sequence);
+            self.wsb.play_custom_animation_repeating(self_, &self.info.active_sequence);
         }
     }
 
     fn delivered(&self, self_: &ActorRef) {
         if !self.state.is_trait_disabled() {
-            body_named(self_, &self.info.body).cancel_custom_animation(self_);
+            self.wsb.cancel_custom_animation(self_);
         }
     }
 }
