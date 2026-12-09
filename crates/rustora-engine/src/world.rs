@@ -71,6 +71,9 @@ pub struct World {
     pub timestep: i32,
     /// `World.ReplayTimestep`: the playback interval of a replay in milliseconds, 0 while paused.
     pub replay_timestep: Cell<i32>,
+    /// The maximum playback speed of a replay: the client runs the world ticks back to back instead of at
+    /// `replay_timestep`, which then only tells that the replay is not paused.
+    pub replay_max_speed: Cell<bool>,
     pub order_latency: i32,
     world_tick: Cell<i32>,
     paused: Cell<bool>,
@@ -159,6 +162,7 @@ impl World {
             world_type,
             timestep,
             replay_timestep: Cell::new(timestep),
+            replay_max_speed: Cell::new(false),
             order_latency,
             world_tick: Cell::new(0),
             pause_shellmap: Cell::new(false),

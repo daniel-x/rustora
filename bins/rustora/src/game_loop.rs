@@ -47,6 +47,8 @@ const MAX_LOGIC_BEHIND: Duration = Duration::from_millis(250);
 const QUEUE_WAIT: Duration = Duration::from_millis(100);
 /// The longest time between two frames without `Graphics.FrameSkip`: `1 / MinReplayFps` of `Game.Loop`.
 const MAX_RENDER_INTERVAL: Duration = Duration::from_millis(100);
+/// How long the frame rate limits show the forced frames after the logic was last behind its schedule.
+const BEHIND_WINDOW: Duration = Duration::from_secs(1);
 const PIXELS_PER_SCROLL_STEP: f64 = 40.0;
 /// The stack size of the simulation thread, that of the main thread on Linux.
 const STACK_SIZE: usize = 8 << 20;
@@ -222,6 +224,8 @@ struct GameLoop {
     bench: Option<crate::bench::Bench>,
     /// When the last logic tick ran, to log gaps.
     last_logic_tick: Instant,
+    /// When a pass last found the logic more than one tick behind its schedule, for the limits of the frame rate.
+    last_behind: Option<Instant>,
     quit: bool,
     queue: FrameQueue,
     /// A built frame that found the queue full.
@@ -281,6 +285,7 @@ impl GameLoop {
             render_before_next_tick: false,
             bench,
             last_logic_tick: now,
+            last_behind: None,
             quit: false,
             queue: start.queue,
             waiting: None,
@@ -629,8 +634,26 @@ impl GameLoop {
         let render_interval = Duration::from_millis(self.client.render_interval() as u64);
         let frame_skip = self.client.frame_skip();
         let vsync = self.apply_vsync();
-        rustora_ui::perf_stats::set_frame_limits(self.client.frame_limits(vsync, self.refresh_hz));
         let now = Instant::now();
+        if now > self.next_logic + logic_interval {
+            self.last_behind = Some(now);
+        }
+        let reason = if self.client.unthrottled() {
+            Some("Maximum speed")
+        } else {
+            self.last_behind
+                .filter(|t| now.saturating_duration_since(*t) < BEHIND_WINDOW)
+                .map(|_| "Ticks behind")
+        };
+        let forced = reason.map(|r| {
+            let interval = if frame_skip {
+                self.client.frame_skip_max_interval()
+            } else {
+                MAX_RENDER_INTERVAL
+            };
+            (r, 1.0 / interval.max(render_interval).as_secs_f64())
+        });
+        rustora_ui::perf_stats::set_frame_limits(self.client.frame_limits(vsync, self.refresh_hz, forced));
         if now.saturating_duration_since(self.next_logic) > MAX_LOGIC_BEHIND {
             self.next_logic = now;
         }
@@ -641,7 +664,7 @@ impl GameLoop {
             let force_render = self.render_before_next_tick || now >= self.forced_next_render;
             let mut ticked = false;
             if self.waiting.is_none() && now >= self.next_logic && !self.render_before_next_tick {
-                self.next_logic = if self.client.benchmarking() {
+                self.next_logic = if self.client.unthrottled() {
                     now
                 } else {
                     self.next_logic + logic_interval

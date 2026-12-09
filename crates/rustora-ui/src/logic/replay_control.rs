@@ -87,6 +87,7 @@ pub fn replay_control_bar(ui: &mut Ui, widget: WidgetId) -> Rc<RefCell<dyn Chrom
         let (w, s) = (world.clone(), speed.clone());
         b.on_click = Some(Rc::new(move |_| {
             s.set(choice);
+            w.replay_max_speed.set(choice == PlaybackSpeed::Maximum);
             if w.replay_timestep.get() != 0 {
                 w.replay_timestep.set(timestep_for(choice));
             }

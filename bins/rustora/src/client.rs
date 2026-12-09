@@ -300,12 +300,15 @@ pub enum VSync {
 
 /// The limits of the frame rate: the tick rate of `logic_interval` with `CapFramerateToGameFps`, else `MaxFramerate`
 /// with `CapFramerate`, and the refresh rate `refresh_hz` of the display with `vsync`. The frame rate is the lowest of
-/// them, and unlimited without any.
+/// them, and unlimited without any. `forced` is the reason for and the rate of the forced frames while the logic ticks
+/// run back to back or fall behind their schedule: `Game.Loop` then builds no other frames, so it replaces the limits
+/// above it.
 fn frame_limits(
     graphics: &rustora_client::settings::GraphicsSection,
     logic_interval: i32,
     vsync: VSync,
     refresh_hz: Option<f64>,
+    forced: Option<(&str, f64)>,
 ) -> Vec<rustora_ui::perf_stats::Target> {
     use rustora_ui::perf_stats::Target;
     let mut limits = Vec::new();
@@ -329,6 +332,13 @@ fn frame_limits(
         limits.push(Target {
             label: label.to_string(),
             rate: refresh_hz,
+        });
+    }
+    if let Some((label, fps)) = forced {
+        limits.retain(|t| t.rate.is_none_or(|r| r < fps));
+        limits.push(Target {
+            label: label.to_string(),
+            rate: Some(fps),
         });
     }
     limits
@@ -1255,7 +1265,7 @@ impl Client {
 
     /// The timestep of the world clock: `OrderManager.SuggestedTimestep`, or `Ui.Timestep` without a world.
     fn world_timestep(&self) -> i32 {
-        if self.benchmarking() {
+        if self.unthrottled() {
             return 1;
         }
         self.shell.as_ref().map_or(UI_TIMESTEP, ShellWorld::suggested_timestep)
@@ -1340,14 +1350,30 @@ impl Client {
         if to_game_fps { self.logic_interval() } else { 1000 / max_framerate }
     }
 
+    /// True if the world ticks run back to back without a timestep: in the benchmark of `--bench-ticks` and at the
+    /// maximum playback speed of a running replay.
+    pub fn unthrottled(&self) -> bool {
+        self.benchmarking()
+            || self.shell.as_ref().is_some_and(|s| {
+                let world = &s.world;
+                world.is_replay() && world.replay_max_speed.get() && world.replay_timestep.get() != 0
+            })
+    }
+
     /// The `Graphics.VSync` setting.
     pub fn vsync_setting(&self) -> bool {
         self.services.settings.borrow().graphics.vsync
     }
 
     /// The limits of the frame rate, see [`frame_limits`].
-    pub fn frame_limits(&self, vsync: VSync, refresh_hz: Option<f64>) -> Vec<rustora_ui::perf_stats::Target> {
-        frame_limits(&self.services.settings.borrow().graphics, self.logic_interval(), vsync, refresh_hz)
+    pub fn frame_limits(&self, vsync: VSync, refresh_hz: Option<f64>, forced: Option<(&str, f64)>) -> Vec<rustora_ui::perf_stats::Target> {
+        frame_limits(
+            &self.services.settings.borrow().graphics,
+            self.logic_interval(),
+            vsync,
+            refresh_hz,
+            forced,
+        )
     }
 
     /// True if `Game.Loop` builds a frame before the next logic tick: in regular gameplay, which excludes replays and
@@ -1384,7 +1410,7 @@ impl Client {
             self.pump_network();
         }
         let timestep = self.world_timestep();
-        if self.benchmarking() || self.world_tick_time.should_advance(now, timestep) {
+        if self.unthrottled() || self.world_tick_time.should_advance(now, timestep) {
             self.world_tick_time.advance(now, timestep);
             self.update_script_host();
             let lag = LagContext::new(&self.services.net.borrow(), now);
@@ -2008,7 +2034,7 @@ mod tests {
     use super::{VSync, frame_limits};
 
     fn texts(graphics: &GraphicsSection, vsync: VSync, refresh_hz: Option<f64>) -> Vec<(String, Option<f64>)> {
-        frame_limits(graphics, 40, vsync, refresh_hz)
+        frame_limits(graphics, 40, vsync, refresh_hz, None)
             .into_iter()
             .map(|t| (t.label, t.rate))
             .collect()
@@ -2032,5 +2058,18 @@ mod tests {
             texts(&graphics, VSync::Forced, None),
             [("Game speed".to_string(), Some(25.0)), ("VSync (forced)".to_string(), None)]
         );
+    }
+
+    #[test]
+    fn frame_limits_while_ticks_are_behind() {
+        let graphics = GraphicsSection {
+            cap_framerate_to_game_fps: true,
+            ..Default::default()
+        };
+        let limits: Vec<_> = frame_limits(&graphics, 1, VSync::On, Some(144.0), Some(("Ticks behind", 16.0)))
+            .into_iter()
+            .map(|t| (t.label, t.rate))
+            .collect();
+        assert_eq!(limits, [("Ticks behind".to_string(), Some(16.0))]);
     }
 }
