@@ -1,7 +1,7 @@
 Label@LAG_DISPLAY:
 	X: 10
-	Y: 70
-	Width: 512
+	Y: (WINDOW_HEIGHT - 140) / 2
+	Width: 640
 	Height: 120
 	Font: Regular
 	Align: Left
