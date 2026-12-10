@@ -76,7 +76,7 @@ impl MapRepository {
             cache.update_remote_search(uid, MapStatus::Searching, None);
         }
         let (url, sender) = (self.url.clone(), self.sender.clone());
-        std::thread::spawn(move || {
+        rustora_core::task::spawn("map repository", move || {
             for batch in query.chunks(QUERY_BATCH_SIZE) {
                 let request = format!("{url}hash/{}/yaml", batch.join(","));
                 let result = web::get(&request);
@@ -115,7 +115,7 @@ impl MapRepository {
             self.on_installed.borrow_mut().entry(uid.to_string()).or_default().push(on_success);
         }
         let (url, sender, uid) = (format!("{}{uid}", self.url), self.sender.clone(), uid.to_string());
-        std::thread::spawn(move || {
+        rustora_core::task::spawn("map repository", move || {
             let last = std::cell::Cell::new((-1i64, -1i32));
             let progress = |received: u64, total: Option<u64>| {
                 let bytes = total.unwrap_or(0) as i64;

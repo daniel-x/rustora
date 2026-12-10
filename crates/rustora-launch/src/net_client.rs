@@ -264,7 +264,17 @@ impl NetworkConnection {
             }
             flag.store(false, Ordering::Relaxed);
         });
-        Ok(NetworkConnection {
+        Ok(NetworkConnection::assemble(stream, client_id, received, connected))
+    }
+
+    /// A connection whose packets arrive through `received`.
+    fn assemble(
+        stream: Box<dyn ByteStream>,
+        client_id: i32,
+        received: Receiver<(i32, Vec<u8>)>,
+        connected: Arc<AtomicBool>,
+    ) -> NetworkConnection {
+        NetworkConnection {
             stream,
             client_id,
             received,
@@ -278,7 +288,7 @@ impl NetworkConnection {
             recorder: None,
             server: String::new(),
             recent: VecDeque::new(),
-        })
+        }
     }
 
     /// Logs a packet from client `from` that does not follow the protocol, with the packets before it.
@@ -806,6 +816,12 @@ pub fn join_game(engine: &Path, support: &str, address: &str, options: &JoinOpti
         }
     }
 }
+
+#[cfg(target_arch = "wasm32")]
+#[path = "net_client_web.rs"]
+mod web;
+#[cfg(target_arch = "wasm32")]
+pub use web::Connected;
 
 #[cfg(test)]
 mod tests {

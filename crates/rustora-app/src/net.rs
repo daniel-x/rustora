@@ -12,6 +12,7 @@ use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, OnceLock};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 use web_time::Instant;
 
@@ -47,6 +48,7 @@ use rustora_ui::net::{
 };
 
 /// How long a join of a server this client started waits for the server to accept players.
+#[cfg(not(target_arch = "wasm32"))]
 const LOCAL_CONNECT_PATIENCE: Duration = Duration::from_secs(60);
 /// The start of the line in which `rustora-server` announces its port.
 const LISTENING_ON_PORT: &str = "Listening on port ";
@@ -390,6 +392,12 @@ impl NetClient {
                     let _ = send.send(result);
                 });
             }
+            #[cfg(target_arch = "wasm32")]
+            JoinTarget::Address(address) => {
+                self.skirmish_file = None;
+                NetworkConnection::connect_web(address, Box::new(move |result| drop(send.send(result))));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             JoinTarget::Address(address) => {
                 self.skirmish_file = None;
                 let created = self

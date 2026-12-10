@@ -918,7 +918,7 @@ pub fn create(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<RefCell<dy
     if rustora_core::disk::is_dir(&dir) {
         let (sender, receiver) = std::sync::mpsc::channel();
         let cancel = browser.cancel_loading.clone();
-        std::thread::spawn(move || {
+        rustora_core::task::spawn("replay browser", move || {
             let _ = sender.send(load_replays(&dir, &cancel));
         });
         *browser.loaded.borrow_mut() = Some(receiver);

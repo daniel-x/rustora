@@ -10,6 +10,7 @@ pub mod hash;
 pub mod log_channels;
 pub mod miniyaml;
 pub mod own_files;
+pub mod task;
 pub mod world_types;
 
 mod angle_tables;

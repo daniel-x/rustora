@@ -173,7 +173,7 @@ impl LocalPlayerProfile {
         };
         let shared = self.inner.clone();
         let file_path = self.file_path.clone();
-        std::thread::spawn(move || {
+        rustora_core::task::spawn("player profile", move || {
             let (state, profile) = link_result(rustora_net::web::get_bytes(&url), &url);
             let mut inner = lock(&shared);
             if inner.generation != generation {
@@ -203,7 +203,7 @@ impl LocalPlayerProfile {
         };
         let shared = self.inner.clone();
         let file_path = self.file_path.clone();
-        std::thread::spawn(move || {
+        rustora_core::task::spawn("player profile", move || {
             let result = crypto_util::generate_key(AUTH_KEY_SIZE).and_then(|key| {
                 let text = crypto_util::encode_key_file(&key)?;
                 write_private(&file_path, &text).map_err(|e| format!("{}: {e}", file_path.display()))?;

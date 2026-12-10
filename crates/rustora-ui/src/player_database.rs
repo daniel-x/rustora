@@ -19,7 +19,7 @@ type Download = Arc<Mutex<Option<Option<Vec<u8>>>>>;
 fn start_download(url: String) -> Download {
     let result: Download = Arc::default();
     let shared = result.clone();
-    std::thread::spawn(move || {
+    rustora_core::task::spawn("player database", move || {
         let body = rustora_net::web::get_bytes(&url).inspect_err(|e| log::debug!("{e}")).ok();
         *shared.lock().expect("download lock") = Some(body);
     });

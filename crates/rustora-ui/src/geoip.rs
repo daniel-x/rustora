@@ -15,12 +15,9 @@ static DATABASE: OnceLock<Option<GeoIp>> = OnceLock::new();
 /// Loads the GeoIP database of `engine_dir` on a background thread. Lookups find no country until it is loaded.
 pub fn initialize(engine_dir: &Path) {
     let path = engine_dir.join(DATABASE_FILE);
-    let spawned = std::thread::Builder::new()
-        .name("geoip".into())
-        .spawn(move || DATABASE.get_or_init(|| GeoIp::load(&path)));
-    if let Err(e) = spawned {
-        log::info!(target: "geoip", "Failed to start loading the database: {e}");
-    }
+    rustora_core::task::spawn("geoip", move || {
+        DATABASE.get_or_init(|| GeoIp::load(&path));
+    });
 }
 
 /// The location of `client`: the one from the server, or else the country of its anonymized address.

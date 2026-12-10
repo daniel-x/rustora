@@ -136,6 +136,87 @@ async function fetchAsset(url, progress) {
   throw failures.length > 0 ? failures.join("; ") : "no asset server is configured";
 }
 
+function hexBytes(hex) {
+  return new Uint8Array(hex.match(/../g).map((h) => parseInt(h, 16)));
+}
+
+// The WebTransport sessions of the game. Each session has one bidirectional stream; the events go to the
+// callback of the module as (0, bytes of the stream), (1, datagram) and (2, reason of the end).
+const transport = {
+  sessions: new Map(),
+  nextId: 1,
+
+  open(url, certificateHash, onEvent) {
+    const id = this.nextId++;
+    const options = certificateHash
+      ? { serverCertificateHashes: [{ algorithm: "sha-256", value: hexBytes(certificateHash) }] }
+      : {};
+    const session = { transport: null, writing: Promise.resolve(), writer: null, datagrams: null, ended: false };
+    this.sessions.set(id, session);
+    const end = (reason) => {
+      if (!session.ended) {
+        session.ended = true;
+        this.sessions.delete(id);
+        onEvent(2, String(reason));
+      }
+    };
+    const read = async (readable, kind) => {
+      const reader = readable.getReader();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) {
+          return;
+        }
+        onEvent(kind, value);
+      }
+    };
+    session.writing = (async () => {
+      const wt = new WebTransport(url, options);
+      session.transport = wt;
+      wt.closed.then(() => end("closed"), (e) => end(e));
+      await wt.ready;
+      session.datagrams = wt.datagrams.writable.getWriter();
+      const stream = await wt.createBidirectionalStream();
+      session.writer = stream.writable.getWriter();
+      read(stream.readable, 0).then(() => end("the server closed the stream"), (e) => end(e));
+      read(wt.datagrams.readable, 1).catch(() => {});
+    })().catch((e) => {
+      end(e);
+      throw e;
+    });
+    return id;
+  },
+
+  send(id, data) {
+    const session = this.sessions.get(id);
+    if (session) {
+      const bytes = data.slice();
+      session.writing = session.writing.then(() => session.writer.write(bytes)).catch(() => {});
+    }
+  },
+
+  sendDatagram(id, data) {
+    const session = this.sessions.get(id);
+    if (!session || !session.datagrams) {
+      return false;
+    }
+    session.datagrams.write(data.slice()).catch(() => {});
+    return true;
+  },
+
+  maxDatagramSize(id) {
+    const session = this.sessions.get(id);
+    return session && session.transport && session.datagrams ? session.transport.datagrams.maxDatagramSize : 0;
+  },
+
+  close(id) {
+    const session = this.sessions.get(id);
+    if (session && session.transport) {
+      session.transport.close();
+    }
+  },
+};
+
 async function main() {
   await init();
   const root = await opfsRoot();
@@ -151,6 +232,7 @@ async function main() {
   }
   globalThis.rustoraPersist = persister(root);
   globalThis.rustoraFetchAsset = fetchAsset;
+  globalThis.rustoraTransport = transport;
   status.remove();
   run(new URLSearchParams(location.search).getAll("arg"));
 }

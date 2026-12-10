@@ -13,6 +13,11 @@ rustc-hash = "2"
 thiserror = "2"
 web-time = "1"
 
+## chrono reads the clock and the time zone of the browser.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"] }
+wasm-bindgen-futures = "0.4"
+
 [lints]
 workspace = true
 

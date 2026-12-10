@@ -2,12 +2,13 @@
 // Copyright (c) The rustora authors.
 
 //! rustora in the browser. The page loads the files of the engine and support directories with [`add_file`] and
-//! [`add_archive`], defines
-//! `rustoraPersist(path, data)` to keep the changed files in the browser storage, and then calls [`run`].
+//! [`add_archive`], defines `rustoraPersist(path, data)` to keep the changed files in the browser storage,
+//! `rustoraFetchAsset` for the content downloads and `rustoraTransport` for the game sessions, and then calls [`run`].
 #![cfg(target_arch = "wasm32")]
 
 use std::path::Path;
 
+use rustora_net::webtransport::Event;
 use wasm_bindgen::prelude::*;
 
 /// The engine directory in the memory of the browser build.
@@ -25,6 +26,51 @@ extern "C" {
     /// on the way and resolves to the bytes of the file.
     #[wasm_bindgen(js_name = rustoraFetchAsset)]
     fn fetch_asset(url: &str, progress: &Closure<dyn Fn(f64, f64)>) -> js_sys::Promise;
+
+    /// Opens a WebTransport session with a bidirectional stream and returns its id. `on_event(kind, data)` gets the
+    /// bytes of the stream (kind 0), the datagrams (1) and the reason of the end (2).
+    #[wasm_bindgen(js_namespace = rustoraTransport, js_name = open)]
+    fn transport_open(url: &str, certificate_hash: Option<String>, on_event: &JsValue) -> u32;
+    #[wasm_bindgen(js_namespace = rustoraTransport, js_name = send)]
+    fn transport_send(session: u32, data: &[u8]);
+    #[wasm_bindgen(js_namespace = rustoraTransport, js_name = sendDatagram)]
+    fn transport_send_datagram(session: u32, data: &[u8]) -> bool;
+    #[wasm_bindgen(js_namespace = rustoraTransport, js_name = maxDatagramSize)]
+    fn transport_max_datagram_size(session: u32) -> u32;
+    #[wasm_bindgen(js_namespace = rustoraTransport, js_name = close)]
+    fn transport_close(session: u32);
+}
+
+/// The WebTransport sessions of the game, which `rustoraTransport` of the page carries.
+struct PageTransport;
+
+impl rustora_net::webtransport::Page for PageTransport {
+    fn open(&self, url: &str, certificate_hash: Option<&str>, mut events: Box<dyn FnMut(Event)>) -> u32 {
+        let on_event = Closure::<dyn FnMut(u32, JsValue)>::new(move |kind: u32, data: JsValue| {
+            events(match kind {
+                0 => Event::Data(js_sys::Uint8Array::new(&data).to_vec()),
+                1 => Event::Datagram(js_sys::Uint8Array::new(&data).to_vec()),
+                _ => Event::Closed(data.as_string().unwrap_or_else(|| format!("{data:?}"))),
+            });
+        });
+        transport_open(url, certificate_hash.map(str::to_string), &on_event.into_js_value())
+    }
+
+    fn send(&self, session: u32, data: &[u8]) {
+        transport_send(session, data);
+    }
+
+    fn send_datagram(&self, session: u32, data: &[u8]) -> bool {
+        transport_send_datagram(session, data)
+    }
+
+    fn max_datagram_size(&self, session: u32) -> usize {
+        transport_max_datagram_size(session) as usize
+    }
+
+    fn close(&self, session: u32) {
+        transport_close(session);
+    }
 }
 
 /// Carries out the downloads of the content installer with `rustoraFetchAsset` of the page.
@@ -109,5 +155,6 @@ pub fn run(args: Vec<String>) {
         persist(&path.to_string_lossy(), data);
     }));
     rustora_net::assets::set_fetcher(std::rc::Rc::new(fetch_through_page));
+    rustora_net::webtransport::set_page(std::rc::Rc::new(PageTransport));
     rustora_app::window::run(Path::new(ENGINE_DIR), SUPPORT_DIR, None, &args);
 }

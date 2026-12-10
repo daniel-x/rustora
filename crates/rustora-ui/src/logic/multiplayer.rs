@@ -171,7 +171,7 @@ impl ServerList {
         let version = services(ui).mod_version.clone();
         let url = server_list_url(rustora_net::web::SERVER_LIST_URL, &version, &services(ui).mod_id, &version);
         let (send, receive) = channel();
-        std::thread::spawn(move || {
+        rustora_core::task::spawn("server list", move || {
             let _ = send.send(rustora_net::web::get(&url));
         });
         *self.query.borrow_mut() = Some(receive);
