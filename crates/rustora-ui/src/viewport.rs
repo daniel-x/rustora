@@ -88,6 +88,10 @@ pub struct Viewport {
     pub max_zoom: f32,
     /// `unlockedMinZoom` once `UnlockMinimumZoom` was called.
     unlocked_min_zoom: Option<f32>,
+    /// The scale of `UnlockMinimumZoom`, which the zooms of another distance keep.
+    unlock_scale: Option<f32>,
+    /// `lastViewportDistance`.
+    distance: WorldViewport,
     size: (i32, i32),
 }
 
@@ -101,14 +105,24 @@ impl Viewport {
             min_zoom: 1.0,
             max_zoom: 2.0,
             unlocked_min_zoom: None,
+            unlock_scale: None,
+            distance,
             size: resolution,
         };
         viewport.update_zooms(distance);
         viewport
     }
 
+    /// Port of `Tick`: takes a changed `Graphics.ViewportDistance`.
+    pub fn tick(&mut self, distance: WorldViewport) {
+        if distance != self.distance {
+            self.update_zooms(distance);
+        }
+    }
+
     /// Port of `UpdateViewportZooms` with `resetCurrentZoom`.
     fn update_zooms(&mut self, distance: WorldViewport) {
+        self.distance = distance;
         let height = self.resolution.1 as f32;
         self.min_zoom = if ALLOW_NATIVE_ZOOM && distance == WorldViewport::Native {
             DEFAULT_SCALE
@@ -117,11 +131,13 @@ impl Viewport {
             calculate_minimum_zoom(height, min, max) * DEFAULT_SCALE
         };
         self.max_zoom = (self.min_zoom * MAX_ZOOM_SCALE).min(height * DEFAULT_SCALE / MAX_ZOOM_WINDOW_HEIGHT as f32);
+        self.unlocked_min_zoom = self.unlock_scale.map(|scale| self.min_zoom * scale);
         self.set_zoom(self.min_zoom);
     }
 
     /// `UnlockMinimumZoom`: spectators may zoom out further by `scale`.
     pub fn unlock_minimum_zoom(&mut self, scale: f32) {
+        self.unlock_scale = Some(scale);
         self.unlocked_min_zoom = Some(self.min_zoom * scale);
     }
 
@@ -219,6 +235,17 @@ mod tests {
 
     fn viewport() -> Viewport {
         Viewport::new(Rect::new(0, 0, 2400, 2400), (1280, 800), WorldViewport::Medium)
+    }
+
+    #[test]
+    fn a_changed_distance_changes_the_zoom_at_the_next_tick() {
+        let mut v = Viewport::new(Rect::new(0, 0, 2400, 2400), (1920, 1080), WorldViewport::Medium);
+        let medium = v.min_zoom;
+        v.tick(WorldViewport::Medium);
+        assert_eq!(v.min_zoom, medium);
+        v.tick(WorldViewport::Close);
+        assert!(v.min_zoom > medium);
+        assert_eq!(v.zoom(), v.min_zoom);
     }
 
     #[test]

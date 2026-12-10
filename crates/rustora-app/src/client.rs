@@ -1407,6 +1407,10 @@ impl Client {
         if ui_due {
             self.ui_tick_time.advance(now, UI_TIMESTEP);
             self.pump_network();
+            if let Some(shell) = &self.shell {
+                let distance = self.services.settings.borrow().graphics.viewport_distance;
+                shell.viewport.borrow_mut().tick(distance);
+            }
         }
         let timestep = self.world_timestep();
         if self.unthrottled() || self.world_tick_time.should_advance(now, timestep) {
