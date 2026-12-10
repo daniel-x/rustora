@@ -6,7 +6,7 @@
 //! dependent server that is told the package of its initial map starts without a scan.
 
 use rustora_core::hash::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -149,6 +149,14 @@ impl ServerMod {
             self.maps.entry(uid).or_insert(entry);
         }
         self.scanned = true;
+    }
+
+    /// The package file of the known map `uid`, `None` for an unknown map or a map folder.
+    pub fn map_file(&self, uid: &str) -> Option<PathBuf> {
+        let entry = self.maps.get(uid)?;
+        let folder = map_folders(&self.data).into_iter().nth(entry.folder)?;
+        let path = Path::new(folder.package.name()).join(&entry.entry);
+        path.is_file().then_some(path)
     }
 
     /// Whether the map `uid` is known, after a rescan if it is not.

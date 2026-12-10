@@ -11,6 +11,7 @@ pub mod dummy;
 pub mod forensics;
 mod initial_lobby;
 pub mod lobby;
+pub mod map_files;
 pub mod master_server;
 pub mod mod_info;
 pub mod nat;

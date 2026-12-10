@@ -23,6 +23,8 @@ pub const STATUS_DENIED: u8 = 1;
 pub const STATUS_BUSY: u8 = 2;
 /// The upstream server failed, redirected to a URL off the whitelist or sent a file of another size.
 pub const STATUS_UPSTREAM_FAILED: u8 = 3;
+/// The server has no map with the requested uid and passes no map downloads on.
+pub const STATUS_NOT_FOUND: u8 = 4;
 
 const MAX_DOWNLOADS: usize = 10;
 const MAX_REDIRECTS: usize = 3;
@@ -352,7 +354,7 @@ impl Entry {
     }
 }
 
-fn write_status(response: &mut impl Write, status: u8, size: u64) -> std::io::Result<()> {
+pub(crate) fn write_status(response: &mut impl Write, status: u8, size: u64) -> std::io::Result<()> {
     let mut head = [0u8; 9];
     head[0] = status;
     head[1..].copy_from_slice(&size.to_le_bytes());

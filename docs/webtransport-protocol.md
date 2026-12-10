@@ -47,15 +47,16 @@ mirrors themselves, because the mirrors do not allow other origins. The server p
 each file in memory, never on disk: clients that ask for a file during its first download follow that download, and
 later clients get the file from memory. A failed download leaves the memory. The code is `crates/rustora-server/src/asset_proxy.rs`, the whitelist `crates/rustora-net/src/assets.rs`.
 
-- URL: `https://<host>:<port>/assets`, same port and certificate as the game sessions. Without `--asset-proxy` the
-  server answers it with HTTP status 404.
+- URL: `https://<host>:<port>/assets`, same port and certificate as the game sessions. Every server accepts it; one
+  without `--asset-proxy` serves only its own maps (see below) and denies other requests.
 - The client opens one bidirectional stream per download, writes the URL of the file as UTF-8 (at most 1024 bytes)
   and finishes its side within 10 s.
 - The server answers with `status:u8, length:u64` and, for status 0, `length` bytes of the file:
   - 0: ok; `length` is the size of the file;
   - 1: denied, the URL is not on the whitelist;
   - 2: busy, the client's address already has a download running, or the server runs 10;
-  - 3: the upstream server failed, redirected off the whitelist or announced another size.
+  - 3: the upstream server failed, redirected off the whitelist or announced another size;
+  - 4: not found, the server has no map with that uid and passes no map downloads on.
 - A response shorter than `length` means that the download broke off. Clients check the SHA1 of `downloads.yaml`.
 - Whitelist, matched exactly: the mirrors of `ra-quickinstall.zip` and `cnc-packages.zip` from the `downloads.yaml`
   files of `ra-content` and `cnc-content`, and the OpenRA source archive of `ASSETS.md`
@@ -67,6 +68,11 @@ later clients get the file from memory. A failed download leaves the memory. The
   these URLs. The answer goes to memory first, at most 16 MB, since it may come without a length, and does not stay
   there. Browsers fetch these URLs directly, since the repository allows other sites, and ask a server only when
   that fails.
+- Maps of the server: every server answers a map download URL `https://resource.openra.net/map/<uid>` from its own
+  package of that map, if it knows the map and the map is a file (`.oramap`), at most 16 MB and 10 at a time per
+  process. Otherwise a server with `--asset-proxy` passes the request on to the map repository, and others answer
+  status 4. A web client in a lobby or game asks its game server first, then the map repository directly, then the
+  asset servers of the page. The code is `crates/rustora-server/src/map_files.rs`.
 - A session ends after 30 s without a running download. A download whose client takes no data for 30 s gets reset.
   Downloads break off when the server instance ends, which an independent server does after each game.
 

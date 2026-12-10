@@ -55,6 +55,12 @@ pub enum Event {
     Connect(Box<dyn ByteStream>, ClientOrigin),
     /// A new WebTransport session and its number.
     WebTransport(u64, rustora_net::webtransport::Session),
+    /// A map download of a web client: the request URL of the map repository and the writer of the response.
+    MapRequest {
+        remote: std::net::SocketAddr,
+        url: String,
+        response: rustora_net::webtransport::AssetResponse,
+    },
     /// A datagram of the WebTransport session with this number, and when it arrived in [`run_time`] milliseconds.
     Datagram { session: u64, data: Vec<u8>, received_ms: u64 },
     Packet {

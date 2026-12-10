@@ -64,11 +64,19 @@ pub fn is_map_url_of(repository: &str, url: &str) -> bool {
     let Some(rest) = url.strip_prefix(repository) else {
         return false;
     };
-    let uid = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
     match rest.strip_prefix("hash/").and_then(|r| r.strip_suffix("/yaml")) {
-        Some(list) => list.split(',').count() <= MAX_MAPS_PER_QUERY && list.split(',').all(uid),
-        None => uid(rest),
+        Some(list) => list.split(',').count() <= MAX_MAPS_PER_QUERY && list.split(',').all(is_map_uid),
+        None => is_map_uid(rest),
     }
+}
+
+/// The uid of a map download URL of the map repository, which a game server answers from its own maps.
+pub fn map_download_uid(url: &str) -> Option<&str> {
+    url.strip_prefix(MAP_REPOSITORY).filter(|uid| is_map_uid(uid))
+}
+
+fn is_map_uid(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// The whitelisted URLs of a download of `downloads.yaml` with the mirror list `mirror_list` or the URL `url`.
@@ -98,8 +106,9 @@ mod fetch {
     pub type Progress = Box<dyn Fn(u64, Option<u64>)>;
     /// Takes the file or the reason of the failure.
     pub type Done = Box<dyn FnOnce(Result<Vec<u8>, String>)>;
-    /// Starts the download of a URL and calls back as it goes.
-    pub type Fetcher = Rc<dyn Fn(String, Progress, Done)>;
+    /// Starts the download of a URL from the given server, or else from the asset servers of the page, and calls
+    /// back as it goes.
+    pub type Fetcher = Rc<dyn Fn(Option<String>, String, Progress, Done)>;
 
     thread_local! {
         static FETCHER: RefCell<Option<Fetcher>> = const { RefCell::new(None) };
@@ -110,10 +119,19 @@ mod fetch {
         FETCHER.with_borrow_mut(|f| *f = Some(fetcher));
     }
 
-    /// Downloads the file at `url`.
+    /// Downloads the file at `url` through the asset servers of the page.
     pub fn fetch(url: String, progress: Progress, done: Done) {
+        fetch_through(None, url, progress, done);
+    }
+
+    /// Downloads the file at `url` through the server at `server` (`host:port`) only.
+    pub fn fetch_from(server: String, url: String, progress: Progress, done: Done) {
+        fetch_through(Some(server), url, progress, done);
+    }
+
+    fn fetch_through(server: Option<String>, url: String, progress: Progress, done: Done) {
         match FETCHER.with_borrow(Clone::clone) {
-            Some(fetcher) => fetcher(url, progress, done),
+            Some(fetcher) => fetcher(server, url, progress, done),
             None => done(Err("the page offers no asset downloads".to_string())),
         }
     }
@@ -133,5 +151,7 @@ mod tests {
         assert!(!is_map_url(&format!("{MAP_REPOSITORY}hash//yaml")));
         assert!(!is_map_url(&format!("{MAP_REPOSITORY}hash/{}/yaml", vec![uid; 51].join(","))));
         assert!(!is_map_url(&format!("https://example.com/map/{uid}")));
+        assert_eq!(map_download_uid(&format!("{MAP_REPOSITORY}{uid}")), Some(uid));
+        assert_eq!(map_download_uid(&format!("{MAP_REPOSITORY}hash/{uid}/yaml")), None);
     }
 }

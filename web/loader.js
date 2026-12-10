@@ -10,7 +10,7 @@ let wasm = null;
 // The servers with an asset proxy (`host:port`) that download the game content for the page, tried in order. The
 // `assets` parameters of the page address go first.
 const ASSET_SERVERS = ["91.99.233.204:443"];
-const ASSET_STATUS = ["ok", "denied", "busy", "the upstream server failed"];
+const ASSET_STATUS = ["ok", "denied", "busy", "the upstream server failed", "not found"];
 const status = document.getElementById("status");
 const statusText = document.getElementById("text");
 const bar = document.getElementById("bar");
@@ -178,10 +178,11 @@ async function fetchAssetFrom(server, url, progress) {
   }
 }
 
-// Downloads a whitelisted file of the content installer through the first asset server that delivers it.
-async function fetchAsset(url, progress) {
+// Downloads a file through the asset session of the given server, or else of the first asset server that delivers
+// it: the whitelisted files of the content installer, and maps.
+async function fetchAsset(url, progress, only) {
   const failures = [];
-  for (const server of assetServers()) {
+  for (const server of only ? [only] : assetServers()) {
     try {
       return await fetchAssetFrom(server, url, progress);
     } catch (e) {

@@ -22,10 +22,11 @@ extern "C" {
     #[wasm_bindgen(js_name = rustoraPersist)]
     fn persist(path: &str, data: Option<Box<[u8]>>);
 
-    /// Downloads the whitelisted file at `url` through a server with an asset proxy. Calls `progress(read, total)`
-    /// on the way and resolves to the bytes of the file.
+    /// Downloads the file at `url` through the asset session of `server` (`host:port`), or else of the first asset
+    /// server of the page that delivers it. Calls `progress(read, total)` on the way and resolves to the bytes of the
+    /// file.
     #[wasm_bindgen(js_name = rustoraFetchAsset)]
-    fn fetch_asset(url: &str, progress: &Closure<dyn Fn(f64, f64)>) -> js_sys::Promise;
+    fn fetch_asset(url: &str, progress: &Closure<dyn Fn(f64, f64)>, server: Option<String>) -> js_sys::Promise;
 
     /// Requests `url` and resolves to the body of a response with status 200.
     #[wasm_bindgen(js_name = rustoraFetch)]
@@ -89,12 +90,12 @@ fn fetch_with_page(url: String, done: rustora_net::web::Fetched) {
     });
 }
 
-/// Carries out the downloads of the content installer with `rustoraFetchAsset` of the page.
-fn fetch_through_page(url: String, progress: rustora_net::assets::Progress, done: rustora_net::assets::Done) {
+/// Carries out the downloads of the content installer and the maps with `rustoraFetchAsset` of the page.
+fn fetch_through_page(server: Option<String>, url: String, progress: rustora_net::assets::Progress, done: rustora_net::assets::Done) {
     let progress = Closure::<dyn Fn(f64, f64)>::new(move |read: f64, total: f64| {
         progress(read as u64, (total > 0.0).then_some(total as u64));
     });
-    let promise = fetch_asset(&url, &progress);
+    let promise = fetch_asset(&url, &progress, server);
     wasm_bindgen_futures::spawn_local(async move {
         let result = wasm_bindgen_futures::JsFuture::from(promise).await;
         drop(progress);

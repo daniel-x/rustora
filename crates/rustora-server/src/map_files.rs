@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) The rustora authors.
+
+//! rustora: web clients download the maps of a server on its asset session (`docs/webtransport-protocol.md`), which
+//! OpenRA does not have. A request is the map repository's download URL of the map; the server answers it from its
+//! own map package, or passes it on to the map repository with `--asset-proxy`.
+
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use rustora_net::assets::MAX_MAP_SIZE;
+use rustora_net::webtransport::AssetResponse;
+
+use crate::asset_proxy::{AssetProxy, STATUS_BUSY, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, write_status};
+
+/// The most map files that the process sends at the same time.
+const MAX_SENDS: usize = 10;
+
+static SENDING: AtomicUsize = AtomicUsize::new(0);
+
+/// Answers the map request `url` of `remote` with `file`, the server's package of the map. Without one, a server with
+/// `asset_proxy` passes the request on to the map repository, and others answer [`STATUS_NOT_FOUND`].
+pub fn serve(remote: SocketAddr, url: String, file: Option<PathBuf>, asset_proxy: bool, response: AssetResponse) {
+    match file {
+        None if asset_proxy => AssetProxy::shared().handle(remote, url, response),
+        None => answer_status(response, STATUS_NOT_FOUND),
+        Some(path) => spawn(move || send_file(remote, &path, response)),
+    }
+}
+
+/// Answers a request that a server without `--asset-proxy` does not serve.
+pub fn deny(response: AssetResponse) {
+    answer_status(response, STATUS_DENIED);
+}
+
+/// Writes only `status`, on a thread, since writing a response must not happen on the WebTransport runtime.
+fn answer_status(mut response: AssetResponse, status: u8) {
+    spawn(move || {
+        let _ = write_status(&mut response, status, 0);
+    });
+}
+
+fn spawn(f: impl FnOnce() + Send + 'static) {
+    if let Err(e) = std::thread::Builder::new().name("Map file".into()).spawn(f) {
+        log::warn!(target: "server", "Map file: no thread: {e}");
+    }
+}
+
+/// Counts a running send while it lives.
+struct Sending;
+
+impl Sending {
+    fn reserve() -> Option<Sending> {
+        let reserved = SENDING.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_SENDS).then_some(n + 1));
+        reserved.is_ok().then_some(Sending)
+    }
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        SENDING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn send_file(remote: SocketAddr, path: &Path, mut response: impl Write) {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let Some(_sending) = Sending::reserve() else {
+        let _ = write_status(&mut response, STATUS_BUSY, 0);
+        log::info!(target: "server", "Map file {name} for {remote}: busy");
+        return;
+    };
+    let data = std::fs::read(path).map_err(|e| e.to_string()).and_then(|data| {
+        if data.len() as u64 > MAX_MAP_SIZE {
+            Err(format!("larger than {MAX_MAP_SIZE} bytes"))
+        } else {
+            Ok(data)
+        }
+    });
+    let result = match data {
+        Ok(data) => write_status(&mut response, STATUS_OK, data.len() as u64)
+            .and_then(|()| response.write_all(&data))
+            .map(|()| format!("sent {} bytes", data.len()))
+            .unwrap_or_else(|e| format!("broke off: {e}")),
+        Err(e) => {
+            let _ = write_status(&mut response, STATUS_NOT_FOUND, 0);
+            format!("unreadable: {e}")
+        }
+    };
+    log::info!(target: "server", "Map file {name} for {remote}: {result}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sends_a_map_file_with_its_length() {
+        let dir = std::env::temp_dir().join(format!("rustora-map-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.oramap");
+        std::fs::write(&path, b"map data").unwrap();
+        let mut response = Vec::new();
+        send_file("127.0.0.1:1".parse().unwrap(), &path, &mut response);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(response[0], STATUS_OK);
+        assert_eq!(u64::from_le_bytes(response[1..9].try_into().unwrap()), 8);
+        assert_eq!(&response[9..], b"map data");
+    }
+}

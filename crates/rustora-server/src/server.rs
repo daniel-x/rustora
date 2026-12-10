@@ -35,6 +35,7 @@ use crate::auth::{PlayerProfile, check_profile};
 use crate::connection::{ClientOrigin, Connection, Event, run_time};
 use crate::datagrams::DatagramState;
 use crate::forensics::{Forensics, MAX_CAPTURE_BYTES, frame_bytes, log_malformed, save_capture};
+use crate::map_files;
 use crate::master_server::MasterServerPinger;
 use crate::mod_info::{MAP_STATUS_UNSAFE_CUSTOM_RULES, MapInfo, ServerMod};
 use crate::nat::PortForward;
@@ -398,12 +399,20 @@ impl SessionHandler for WebTransportEvents {
     }
 
     fn serves_assets(&self) -> bool {
-        self.asset_proxy
+        true
     }
 
     fn asset_request(&self, remote: SocketAddr, request: String, response: webtransport::AssetResponse) {
-        if self.asset_proxy {
+        if rustora_net::assets::map_download_uid(&request).is_some() {
+            let _ = self.events.send(Event::MapRequest {
+                remote,
+                url: request,
+                response,
+            });
+        } else if self.asset_proxy {
             AssetProxy::shared().handle(remote, request, response);
+        } else {
+            map_files::deny(response);
         }
     }
 }
@@ -780,6 +789,10 @@ impl Server {
             Event::WebTransport(session, s) => {
                 let datagrams = DatagramState::new(session, s.datagrams);
                 self.accept_connection(Box::new(s.stream), ClientOrigin::Network(s.remote), Some(datagrams));
+            }
+            Event::MapRequest { remote, url, response } => {
+                let file = rustora_net::assets::map_download_uid(&url).and_then(|uid| self.game_mod.map_file(uid));
+                map_files::serve(remote, url, file, self.settings.asset_proxy, response);
             }
             Event::Datagram {
                 session,
