@@ -184,7 +184,11 @@ mod unavailable {
 pub use unavailable::*;
 
 /// Takes the body of a response with status 200, or the reason of the failure.
+#[cfg(not(target_arch = "wasm32"))]
 pub type Fetched = Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>;
+/// Takes the body of a response with status 200, or the reason of the failure; the page calls it on its thread.
+#[cfg(target_arch = "wasm32")]
+pub type Fetched = Box<dyn FnOnce(Result<Vec<u8>, String>)>;
 
 /// Requests `url` in the background and passes the body of a response with status 200 to `done`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -216,7 +220,7 @@ mod page_fetch {
     }
 
     /// Requests `url` through the page and passes the body of a response with status 200 to `done`.
-    pub fn fetch(url: String, done: impl FnOnce(Result<Vec<u8>, String>) + Send + 'static) {
+    pub fn fetch(url: String, done: impl FnOnce(Result<Vec<u8>, String>) + 'static) {
         match FETCHER.with_borrow(Clone::clone) {
             Some(fetcher) => fetcher(url, Box::new(done)),
             None => done(Err(format!("{url}: the page offers no requests"))),

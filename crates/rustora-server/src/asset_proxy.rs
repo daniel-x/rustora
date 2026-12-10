@@ -49,6 +49,8 @@ pub struct AssetProxy {
     /// The files downloaded or being downloaded, by [`Source::file`]. They stay in memory for the life of the process
     /// and never go to disk.
     cache: Mutex<HashMap<usize, Arc<Entry>>>,
+    /// The map repository whose queries and map downloads pass, [`assets::MAP_REPOSITORY`] but in tests.
+    map_repository: String,
 }
 
 /// A running download, which ends when it gets dropped.
@@ -79,6 +81,7 @@ impl AssetProxy {
             agent,
             running: Mutex::new(HashSet::new()),
             cache: Mutex::new(HashMap::new()),
+            map_repository: assets::MAP_REPOSITORY.to_string(),
         }
     }
 
@@ -128,6 +131,9 @@ impl AssetProxy {
     }
 
     fn transfer(&self, ip: IpAddr, url: &str, response: &mut impl Write) -> (String, u64) {
+        if assets::is_map_url_of(&self.map_repository, url) {
+            return self.transfer_map(ip, url, response);
+        }
         let Some(source) = self.source(url).filter(|s| s.size.is_some_and(|size| size <= MAX_SIZE)) else {
             let _ = write_status(response, STATUS_DENIED, 0);
             return ("denied".into(), 0);
@@ -155,6 +161,33 @@ impl AssetProxy {
         }
     }
 
+    /// Passes on a query or a map download of the map repository. The answer goes to memory first, up to
+    /// [`assets::MAX_MAP_SIZE`], since it may come without a length; it does not stay there.
+    fn transfer_map(&self, ip: IpAddr, url: &str, response: &mut impl Write) -> (String, u64) {
+        let Some(_slot) = self.reserve(ip) else {
+            let _ = write_status(response, STATUS_BUSY, 0);
+            return ("busy".into(), 0);
+        };
+        let mut data = Vec::new();
+        let read = self.open(url, None).and_then(|body| {
+            body.take(assets::MAX_MAP_SIZE + 1)
+                .read_to_end(&mut data)
+                .map_err(|e| e.to_string())
+        });
+        if let Err(e) = read {
+            let _ = write_status(response, STATUS_UPSTREAM_FAILED, 0);
+            return (format!("upstream failed: {e}"), 0);
+        }
+        if data.len() as u64 > assets::MAX_MAP_SIZE {
+            let _ = write_status(response, STATUS_UPSTREAM_FAILED, 0);
+            return ("upstream failed: larger than the map limit".into(), 0);
+        }
+        if let Err(e) = write_status(response, STATUS_OK, data.len() as u64).and_then(|()| response.write_all(&data)) {
+            return (format!("client gone: {e}"), 0);
+        }
+        ("ok".into(), data.len() as u64)
+    }
+
     /// Downloads `url` into `entry`, which other clients follow, and sends it to `response` on the way. The download
     /// goes on when this client leaves, for the others and the later ones. A failed download leaves the memory.
     fn download(&self, url: &str, size: u64, file: usize, entry: &Entry, response: &mut impl Write) -> (String, u64) {
@@ -163,7 +196,7 @@ impl AssetProxy {
             self.cache.lock().unwrap_or_else(|e| e.into_inner()).remove(&file);
             (reason, sent)
         };
-        let mut body = match self.open(url, size) {
+        let mut body = match self.open(url, Some(size)) {
             Ok(body) => body,
             Err(e) => {
                 let _ = write_status(response, STATUS_UPSTREAM_FAILED, 0);
@@ -198,18 +231,23 @@ impl AssetProxy {
         }
     }
 
-    /// The body of `url` with status 200, after at most [`MAX_REDIRECTS`] redirects to URLs of the whitelist.
-    fn open(&self, url: &str, size: u64) -> Result<impl Read + use<>, String> {
+    /// The body of `url` with status 200, after at most [`MAX_REDIRECTS`] redirects to URLs of the whitelist. A file
+    /// of the whitelist has the `size` it announces; without a `size`, `url` is one of the map repository, and so are
+    /// its redirects.
+    fn open(&self, url: &str, size: Option<u64>) -> Result<impl Read + use<>, String> {
+        let limit = size.unwrap_or(assets::MAX_MAP_SIZE + 1);
         let mut current = url.to_string();
         for _ in 0..=MAX_REDIRECTS {
             let mut upstream = self.agent.get(&current).call().map_err(|e| e.to_string())?;
             let status = upstream.status().as_u16();
             if status == 200 {
                 let length = upstream.body().content_length();
-                if length.is_some_and(|l| l != size) {
-                    return Err(format!("size {} instead of {size}", length.unwrap_or(0)));
+                if let (Some(length), Some(size)) = (length, size)
+                    && length != size
+                {
+                    return Err(format!("size {length} instead of {size}"));
                 }
-                return Ok(upstream.into_body().into_with_config().limit(size).reader());
+                return Ok(upstream.into_body().into_with_config().limit(limit).reader());
             }
             if !matches!(status, 301 | 302 | 303 | 307 | 308) {
                 return Err(format!("status {status}"));
@@ -220,7 +258,11 @@ impl AssetProxy {
                 .and_then(|l| l.to_str().ok())
                 .unwrap_or_default()
                 .to_string();
-            if self.source(&location).is_none() {
+            let allowed = match size {
+                Some(_) => self.source(&location).is_some(),
+                None => assets::is_map_url_of(&self.map_repository, &location),
+            };
+            if !allowed {
                 return Err("redirect off the whitelist".into());
             }
             current = location;
@@ -325,7 +367,10 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A local HTTP server that answers each request by its path: `/file` with `size` bytes of 7, `/redirect` and
+    /// The path of a map download, which the local HTTP server answers like `/file`.
+    const MAP_PATH: &str = "/30f788ead6d07f79b91b9d562e5d0ed5ddd09175";
+
+    /// A local HTTP server that answers each request by its path: `/file` and [`MAP_PATH`] with `size` bytes of 7, `/redirect` and
     /// `/away` with redirects, everything else with 404.
     fn upstream(size: usize) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -340,14 +385,14 @@ mod tests {
                 while reader.read_line(&mut String::new()).unwrap() > 2 {}
                 let path = line.split(' ').nth(1).unwrap_or_default().to_string();
                 let head = match path.as_str() {
-                    "/file" => format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n"),
+                    "/file" | MAP_PATH => format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n"),
                     "/redirect" => format!("HTTP/1.1 302 Found\r\nLocation: {host}/file\r\nContent-Length: 0\r\n"),
                     "/loop" => format!("HTTP/1.1 302 Found\r\nLocation: {host}/loop\r\nContent-Length: 0\r\n"),
                     "/away" => "HTTP/1.1 302 Found\r\nLocation: http://example.com/\r\nContent-Length: 0\r\n".into(),
                     _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n".into(),
                 };
                 let _ = stream.write_all(format!("{head}Connection: close\r\n\r\n").as_bytes());
-                if path == "/file" {
+                if path == "/file" || path == MAP_PATH {
                     let _ = stream.write_all(&vec![7u8; size]);
                 }
             }
@@ -436,6 +481,18 @@ mod tests {
         assert_eq!((second[0], second.len()), (STATUS_OK, 9 + 100_000));
         assert!(second[9..].iter().all(|&b| b == 9));
         assert_eq!(requests.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn map_repository_urls_pass_through() {
+        let base = upstream(1000);
+        let mut proxy = proxy(&base, &[]);
+        proxy.map_repository = format!("{base}/");
+        let (status, size, body) = request(&proxy, &format!("{base}{MAP_PATH}"));
+        assert_eq!((status, size, body.len()), (STATUS_OK, 1000, 1000));
+        let missing = request(&proxy, &format!("{base}/{}", "0".repeat(40)));
+        assert_eq!(missing.0, STATUS_UPSTREAM_FAILED);
+        assert_eq!(request(&proxy, &format!("{base}/file")).0, STATUS_DENIED);
     }
 
     #[test]

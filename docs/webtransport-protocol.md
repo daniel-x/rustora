@@ -62,6 +62,11 @@ later clients get the file from memory. A failed download leaves the memory. The
   (`https://github.com/OpenRA/OpenRA/archive/refs/tags/release-20250330.zip`). The server follows at most 3
   redirects, each only to a URL of the whitelist; `https://codeload.github.com/OpenRA/OpenRA/zip/refs/tags/release-20250330`
   is on it only as a redirect target.
+- Map repository: map queries `https://resource.openra.net/map/hash/<uid>,<uid>/yaml` (at most 50 maps) and map
+  downloads `https://resource.openra.net/map/<uid>`, where a uid is 40 lower case hex digits. Redirects must stay on
+  these URLs. The answer goes to memory first, at most 16 MB, since it may come without a length, and does not stay
+  there. Browsers fetch these URLs directly, since the repository allows other sites, and ask a server only when
+  that fails.
 - A session ends after 30 s without a running download. A download whose client takes no data for 30 s gets reset.
   Downloads break off when the server instance ends, which an independent server does after each game.
 

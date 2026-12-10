@@ -46,6 +46,31 @@ pub const FILES: &[AssetFile] = &[
 /// The URLs that the proxy follows only as redirect targets of the [`FILES`].
 pub const REDIRECT_TARGETS: &[&str] = &["https://codeload.github.com/OpenRA/OpenRA/zip/refs/tags/release-20250330"];
 
+/// The map repository (`WebServices.MapRepository`). The proxy passes on its map queries and map downloads by map hash.
+pub const MAP_REPOSITORY: &str = "https://resource.openra.net/map/";
+/// The most maps of one query, `QUERY_BATCH_SIZE` of the client.
+pub const MAX_MAPS_PER_QUERY: usize = 50;
+/// The largest answer of the map repository that the proxy passes on.
+pub const MAX_MAP_SIZE: u64 = 16 << 20;
+
+/// A query of map details (`hash/<uid>,<uid>/yaml`) or a map download (`<uid>`) of the map repository; a map uid is a
+/// SHA1 in lower case hex.
+pub fn is_map_url(url: &str) -> bool {
+    is_map_url_of(MAP_REPOSITORY, url)
+}
+
+/// [`is_map_url`] for the map repository at `repository`.
+pub fn is_map_url_of(repository: &str, url: &str) -> bool {
+    let Some(rest) = url.strip_prefix(repository) else {
+        return false;
+    };
+    let uid = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    match rest.strip_prefix("hash/").and_then(|r| r.strip_suffix("/yaml")) {
+        Some(list) => list.split(',').count() <= MAX_MAPS_PER_QUERY && list.split(',').all(uid),
+        None => uid(rest),
+    }
+}
+
 /// The whitelisted URLs of a download of `downloads.yaml` with the mirror list `mirror_list` or the URL `url`.
 pub fn urls_of(mirror_list: Option<&str>, url: Option<&str>) -> Vec<&'static str> {
     match (mirror_list, url) {
@@ -91,5 +116,22 @@ mod fetch {
             Some(fetcher) => fetcher(url, progress, done),
             None => done(Err("the page offers no asset downloads".to_string())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_urls_are_queries_and_downloads_by_map_hash() {
+        let uid = "30f788ead6d07f79b91b9d562e5d0ed5ddd09175";
+        assert!(is_map_url(&format!("{MAP_REPOSITORY}{uid}")));
+        assert!(is_map_url(&format!("{MAP_REPOSITORY}hash/{uid},{uid}/yaml")));
+        assert!(!is_map_url(&format!("{MAP_REPOSITORY}{}", uid.to_uppercase())));
+        assert!(!is_map_url(&format!("{MAP_REPOSITORY}{uid}/../x")));
+        assert!(!is_map_url(&format!("{MAP_REPOSITORY}hash//yaml")));
+        assert!(!is_map_url(&format!("{MAP_REPOSITORY}hash/{}/yaml", vec![uid; 51].join(","))));
+        assert!(!is_map_url(&format!("https://example.com/map/{uid}")));
     }
 }

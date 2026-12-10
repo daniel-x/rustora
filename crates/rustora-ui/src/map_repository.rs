@@ -76,6 +76,19 @@ impl MapRepository {
             cache.update_remote_search(uid, MapStatus::Searching, None);
         }
         let (url, sender) = (self.url.clone(), self.sender.clone());
+        #[cfg(target_arch = "wasm32")]
+        for batch in query.chunks(QUERY_BATCH_SIZE) {
+            let (sender, batch) = (sender.clone(), batch.to_vec());
+            let request = format!("{url}hash/{}/yaml", batch.join(","));
+            fetch_from_repository(request, Box::new(|_, _| {}), move |result| {
+                let result = result.map(|body| String::from_utf8_lossy(&body).into_owned());
+                if let Err(e) = &result {
+                    log::debug!("Remote map query failed with error: {e}");
+                }
+                let _ = sender.send(Event::Details { batch, result });
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         rustora_core::task::spawn("map repository", move || {
             for batch in query.chunks(QUERY_BATCH_SIZE) {
                 let request = format!("{url}hash/{}/yaml", batch.join(","));
@@ -115,6 +128,25 @@ impl MapRepository {
             self.on_installed.borrow_mut().entry(uid.to_string()).or_default().push(on_success);
         }
         let (url, sender, uid) = (format!("{}{uid}", self.url), self.sender.clone(), uid.to_string());
+        #[cfg(target_arch = "wasm32")]
+        {
+            let progress_sender = sender.clone();
+            let progress_uid = uid.clone();
+            let progress = move |received: u64, total: Option<u64>| {
+                let _ = progress_sender.send(Event::Progress {
+                    uid: progress_uid.clone(),
+                    bytes: total.unwrap_or(0) as i64,
+                    percentage: total.filter(|&t| t > 0).map_or(0, |t| (received * 100 / t) as i32),
+                });
+            };
+            fetch_from_repository(url.clone(), Box::new(progress), move |result| {
+                let result = result
+                    .map(|data| (format!("{uid}.oramap"), data))
+                    .map_err(|e| format!("{url}: {e}"));
+                let _ = sender.send(Event::Downloaded { uid, result });
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         rustora_core::task::spawn("map repository", move || {
             let last = std::cell::Cell::new((-1i64, -1i32));
             let progress = |received: u64, total: Option<u64>| {
@@ -192,4 +224,19 @@ impl MapRepository {
             }
         }
     }
+}
+
+/// Requests `url` of the map repository from a browser. The repository allows other sites; if the request still
+/// fails, a server with an asset proxy fetches it. Only the server reports `progress`. A browser cannot read the
+/// file name of a download from another site.
+#[cfg(target_arch = "wasm32")]
+fn fetch_from_repository(url: String, progress: rustora_net::assets::Progress, done: impl FnOnce(Result<Vec<u8>, String>) + 'static) {
+    let fallback = url.clone();
+    web::fetch(url, move |direct| match direct {
+        Ok(data) => done(Ok(data)),
+        Err(e) => {
+            log::info!("{e}; asking a server with an asset proxy");
+            rustora_net::assets::fetch(fallback, progress, Box::new(done));
+        }
+    });
 }
