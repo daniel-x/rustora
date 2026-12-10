@@ -3,6 +3,7 @@
 
 //! OpenRA compatible game server (`OpenRA.Game/Server`).
 
+pub mod asset_proxy;
 pub mod auth;
 pub mod connection;
 pub mod datagrams;

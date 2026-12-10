@@ -19,6 +19,8 @@
 //! `--idle-timeout` drops lobby clients that sent no order for this long, 1800 seconds by default, 0 disables it.
 //! `--dummy-player` lists the virtual player Dummy in a lobby without humans; the first human who joins sees Dummy
 //! say `hf!` and leave.
+//! `--asset-proxy` lets web clients download the game content through the server's WebTransport path `/assets`
+//! (`asset_proxy`).
 //! SIGTERM, SIGINT and SIGHUP end the server like the end of a dependent server's game, which closes the WebTransport
 //! sessions, so their clients notice at once; a second signal exits at once.
 
@@ -40,7 +42,7 @@ fn usage(problem: &str) -> ! {
          [--name <text>] [--password <text>] [--seed <int>] [--dependent] \
          [--enable-singleplayer] [--enable-sync-reports] [--disable-geoip] [--advertise-online] [--discover-nat-devices] [--require-authentication] [--profile-whitelist <id,id>] \
          [--profile-blacklist <id,id>] [--player-profile-url <url>] [--server-advertise-url <url>] \
-         [--idle-timeout <seconds>] [--dummy-player] [--disable-web-transport] [--web-transport-certificate <pem> --web-transport-key <pem>]"
+         [--idle-timeout <seconds>] [--dummy-player] [--disable-web-transport] [--web-transport-certificate <pem> --web-transport-key <pem>] [--asset-proxy]"
     );
     std::process::exit(2);
 }
@@ -134,6 +136,7 @@ fn main() {
             "--disable-web-transport" => settings.enable_web_transport = false,
             "--web-transport-certificate" => certificate = Some(PathBuf::from(value())),
             "--web-transport-key" => key = Some(PathBuf::from(value())),
+            "--asset-proxy" => settings.asset_proxy = true,
             _ => usage(&format!("unknown argument {a}")),
         }
     }

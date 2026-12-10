@@ -39,6 +39,30 @@ client). Integers are little endian unless this document says varint.
   Handshake, lobby, chat and all frame 0 orders always use the stream, and the pings never do. A client that never
   sends a batch datagram plays its whole game over the stream, like a TCP client.
 
+## Asset downloads
+
+A server started with `--asset-proxy` lets web clients download the game content, which they cannot fetch from the
+mirrors themselves, because the mirrors do not allow other origins. The server passes the bytes through and stores
+nothing. The code is `crates/rustora-server/src/asset_proxy.rs`.
+
+- URL: `https://<host>:<port>/assets`, same port and certificate as the game sessions. Without `--asset-proxy` the
+  server answers it with HTTP status 404.
+- The client opens one bidirectional stream per download, writes the URL of the file as UTF-8 (at most 1024 bytes)
+  and finishes its side within 10 s.
+- The server answers with `status:u8, length:u64` and, for status 0, `length` bytes of the file:
+  - 0: ok; `length` is the size of the file;
+  - 1: denied, the URL is not on the whitelist;
+  - 2: busy, the client's address already has a download running, or the server runs 10;
+  - 3: the upstream server failed, redirected off the whitelist or announced another size.
+- A response shorter than `length` means that the download broke off. Clients check the SHA1 of `downloads.yaml`.
+- Whitelist, matched exactly: the mirrors of `ra-quickinstall.zip` and `cnc-packages.zip` from the `downloads.yaml`
+  files of `ra-content` and `cnc-content`, and the OpenRA source archive of `ASSETS.md`
+  (`https://github.com/OpenRA/OpenRA/archive/refs/tags/release-20250330.zip`). The server follows at most 3
+  redirects, each only to a URL of the whitelist; `https://codeload.github.com/OpenRA/OpenRA/zip/refs/tags/release-20250330`
+  is on it only as a redirect target.
+- A session ends after 30 s without a running download. A download whose client takes no data for 30 s gets reset.
+  Downloads break off when the server instance ends, which an independent server does after each game.
+
 ## Pings
 
 The server pings each client once a second to measure its latency, like an OpenRA server. On TCP the pings use the

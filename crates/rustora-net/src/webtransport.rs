@@ -9,7 +9,7 @@
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -35,6 +35,14 @@ const READ_BUFFER: usize = 16384;
 /// Each batch of the game protocol repeats what older batches carried, so old queued datagrams would only delay the
 /// newest one. The queue holds one batch of 4 datagrams of the largest size.
 const DATAGRAM_SEND_BUFFER: usize = 8192;
+/// The path of the sessions for asset downloads. Sessions on any other path carry the game protocol.
+pub const ASSET_PATH: &str = "/assets";
+/// The longest request on a stream of an asset session.
+const MAX_ASSET_REQUEST: usize = 1024;
+/// How many written chunks of an asset response wait at most for the stream, which blocks further writes.
+const ASSET_QUEUE: usize = 2;
+/// How long an asset session without a running download and a response write may wait at most.
+const ASSET_IDLE: Duration = Duration::from_secs(30);
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -156,6 +164,89 @@ pub enum Certificate {
 pub trait SessionHandler: Send + Sync + 'static {
     fn session(&self, id: u64, session: Session);
     fn datagram(&self, id: u64, data: Vec<u8>);
+
+    /// Whether sessions on [`ASSET_PATH`] get accepted. Without, they get the HTTP status 404.
+    fn serves_assets(&self) -> bool {
+        false
+    }
+
+    /// A stream of an asset session: the request text from `remote` and the writer of the response. It runs on the
+    /// runtime, so it hands blocking work to a thread of its own.
+    fn asset_request(&self, _remote: SocketAddr, _request: String, _response: AssetResponse) {}
+}
+
+/// The response side of an asset request stream. A write blocks while the stream is behind, so the response never
+/// queues more than a few chunks. Dropping it finishes the stream. Writing must not happen on the runtime.
+pub struct AssetResponse {
+    chunks: tokio::sync::mpsc::Sender<Vec<u8>>,
+}
+
+impl Write for AssetResponse {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.chunks
+            .blocking_send(buf.to_vec())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Reads the request of an asset stream up to its end: UTF-8 text of at most [`MAX_ASSET_REQUEST`] bytes.
+async fn read_asset_request(recv: &mut RecvStream) -> Option<String> {
+    let mut request = Vec::new();
+    let mut buf = [0u8; 256];
+    while let Some(n) = recv.read(&mut buf).await.ok()? {
+        request.extend_from_slice(&buf[..n]);
+        if request.len() > MAX_ASSET_REQUEST {
+            return None;
+        }
+    }
+    String::from_utf8(request).ok()
+}
+
+/// Serves one stream of an asset session: reads the request, hands it to `handler` and sends what the handler writes.
+/// A write that waits longer than [`ASSET_IDLE`] resets the stream.
+async fn serve_asset_stream(mut send: SendStream, mut recv: RecvStream, remote: SocketAddr, handler: Arc<dyn SessionHandler>) {
+    let Ok(Some(request)) = tokio::time::timeout(STREAM_TIMEOUT, read_asset_request(&mut recv)).await else {
+        let _ = send.reset(1u32.into());
+        return;
+    };
+    let (chunks, mut queue) = tokio::sync::mpsc::channel(ASSET_QUEUE);
+    handler.asset_request(remote, request, AssetResponse { chunks });
+    while let Some(chunk) = queue.recv().await {
+        if !matches!(tokio::time::timeout(ASSET_IDLE, send.write_all(&chunk)).await, Ok(Ok(()))) {
+            let _ = send.reset(1u32.into());
+            return;
+        }
+    }
+    let _ = tokio::time::timeout(ASSET_IDLE, send.finish()).await;
+}
+
+/// Accepts the streams of an asset session until the peer closes it. The session ends when it has had no stream
+/// for [`ASSET_IDLE`].
+async fn serve_assets(connection: Connection, remote: SocketAddr, handler: Arc<dyn SessionHandler>) {
+    let active = Arc::new(AtomicUsize::new(0));
+    loop {
+        match tokio::time::timeout(ASSET_IDLE, connection.accept_bi()).await {
+            Ok(Ok((send, recv))) => {
+                let (handler, active) = (handler.clone(), active.clone());
+                active.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    serve_asset_stream(send, recv, remote, handler).await;
+                    active.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+            Ok(Err(_)) => return,
+            Err(_) if active.load(Ordering::Relaxed) == 0 => {
+                connection.close(0u32.into(), b"idle");
+                return;
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 async fn make_identity(certificate: &Certificate) -> Result<Identity, String> {
@@ -200,15 +291,25 @@ fn pinned_hash(certificate: &Certificate, identity: &Identity) -> Option<String>
     }
 }
 
-/// Accepts one session from any origin, so that web clients from other sites can connect, and waits for its stream.
+/// Accepts one session from any origin, so that web clients from other sites can connect. A session on
+/// [`ASSET_PATH`] serves asset requests, any other waits for its stream of the game protocol.
 async fn accept_session(incoming: wtransport::endpoint::IncomingSession, id: u64, handler: Arc<dyn SessionHandler>) {
     let Ok(request) = incoming.await else {
         return;
     };
     let remote = canonical(request.remote_address());
+    let assets = request.path() == ASSET_PATH;
+    if assets && !handler.serves_assets() {
+        request.not_found().await;
+        return;
+    }
     let Ok(connection) = request.accept().await else {
         return;
     };
+    if assets {
+        serve_assets(connection, remote, handler).await;
+        return;
+    }
     let Ok(Ok((send, recv))) = tokio::time::timeout(STREAM_TIMEOUT, connection.accept_bi()).await else {
         connection.close(0u32.into(), b"no stream");
         return;
@@ -273,6 +374,11 @@ impl ServerEndpoint {
         Ok(ServerEndpoint { endpoint, hash, tasks })
     }
 
+    /// The UDP port of the endpoint.
+    pub fn local_port(&self) -> Option<u16> {
+        self.endpoint.local_addr().ok().map(|a| a.port())
+    }
+
     /// The hex SHA-256 hash of the current self-signed certificate, `None` for a certificate from files.
     pub fn certificate_hash(&self) -> Option<String> {
         self.hash.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -291,16 +397,7 @@ impl Drop for ServerEndpoint {
     }
 }
 
-/// Connects to the server at `host` and `port`, opens the stream and hands received datagrams to `on_datagram`. The
-/// client pins the certificate by `certificate_hash` (hex) or, without one, checks it against the system's certificate
-/// authorities and `host`.
-pub fn connect(
-    host: &str,
-    port: u16,
-    certificate_hash: Option<&str>,
-    timeout: Duration,
-    on_datagram: impl Fn(Vec<u8>) + Send + 'static,
-) -> Result<Session, String> {
+fn client_config(certificate_hash: Option<&str>) -> Result<ClientConfig, String> {
     let builder = ClientConfig::builder().with_bind_default();
     let builder = match certificate_hash {
         Some(hex) => {
@@ -311,11 +408,61 @@ pub fn connect(
     };
     let mut config = builder.build();
     config.quic_config_mut().transport_config(transport_config()?);
-    let url = if host.contains(':') {
-        format!("https://[{host}]:{port}/")
+    Ok(config)
+}
+
+fn session_url(host: &str, port: u16, path: &str) -> String {
+    if host.contains(':') {
+        format!("https://[{host}]:{port}{path}")
     } else {
-        format!("https://{host}:{port}/")
-    };
+        format!("https://{host}:{port}{path}")
+    }
+}
+
+/// Sends `request` on a new stream of an asset session with the server at `host` and `port` and returns the whole
+/// response. The certificate check works like in [`connect`].
+pub fn request_asset(host: &str, port: u16, certificate_hash: Option<&str>, request: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+    let config = client_config(certificate_hash)?;
+    let url = session_url(host, port, ASSET_PATH);
+    let _guard = runtime().enter();
+    runtime().block_on(async move {
+        let exchange = async {
+            let endpoint = Endpoint::client(config).map_err(|e| e.to_string())?;
+            let connection = endpoint.connect(&url).await.map_err(|e| e.to_string())?;
+            let (mut send, mut recv) = connection
+                .open_bi()
+                .await
+                .map_err(|e| e.to_string())?
+                .await
+                .map_err(|e| e.to_string())?;
+            send.write_all(request.as_bytes()).await.map_err(|e| e.to_string())?;
+            send.finish().await.map_err(|e| e.to_string())?;
+            let mut response = Vec::new();
+            let mut buf = vec![0u8; READ_BUFFER];
+            while let Some(n) = recv.read(&mut buf).await.map_err(|e| e.to_string())? {
+                response.extend_from_slice(&buf[..n]);
+            }
+            connection.close(0u32.into(), b"");
+            Ok::<_, String>(response)
+        };
+        tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| format!("no asset response from {url} within {} s", timeout.as_secs()))?
+    })
+}
+
+/// Connects to the server at `host` and `port`, opens the stream and hands received datagrams to `on_datagram`. The
+/// client pins the certificate by `certificate_hash` (hex) or, without one, checks it against the system's certificate
+/// authorities and `host`.
+pub fn connect(
+    host: &str,
+    port: u16,
+    certificate_hash: Option<&str>,
+    timeout: Duration,
+    on_datagram: impl Fn(Vec<u8>) + Send + 'static,
+) -> Result<Session, String> {
+    let config = client_config(certificate_hash)?;
+    let url = session_url(host, port, "/");
     let _guard = runtime().enter();
     runtime().block_on(async move {
         let established = async {
@@ -395,5 +542,6 @@ mod tests {
         assert_eq!(server.stream.read(&mut buf).unwrap(), 0);
         let wrong = "00".repeat(32);
         assert!(connect("127.0.0.1", port, Some(&wrong), Duration::from_secs(5), |_| {}).is_err());
+        assert!(request_asset("127.0.0.1", port, Some(&hash), "https://example.com/", Duration::from_secs(5)).is_err());
     }
 }

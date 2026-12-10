@@ -3084,6 +3084,7 @@ dependencies = [
  "rustora-net",
  "sha1 0.10.7",
  "socket2 0.5.10",
+ "ureq",
 ]
 
 [[package]]

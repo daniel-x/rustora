@@ -20,6 +20,7 @@ rustora-game = { path = "../rustora-game" }
 rustora-net = { path = "../rustora-net" }
 sha1 = { version = "0.10", features = ["oid"] }
 socket2 = "0.5"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 rand = "0.8"

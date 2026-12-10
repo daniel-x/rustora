@@ -30,6 +30,7 @@ use rustora_net::session::{Client, ClientState, ConnectionQuality, Global, Sessi
 use rustora_net::stream::{ByteStream, PipeEnd, pipe};
 use rustora_net::webtransport::{self, ServerEndpoint, SessionHandler};
 
+use crate::asset_proxy::AssetProxy;
 use crate::auth::{PlayerProfile, check_profile};
 use crate::connection::{ClientOrigin, Connection, Event, run_time};
 use crate::datagrams::DatagramState;
@@ -114,6 +115,8 @@ pub struct ServerSettings {
     /// rustora: PEM files of the WebTransport certificate chain and its key, which a certificate authority signed.
     /// Without them the server uses a self-signed certificate that clients pin by its hash.
     pub web_transport_certificate: Option<(PathBuf, PathBuf)>,
+    /// rustora: WebTransport sessions on `/assets` download the files of the asset proxy's whitelist for web clients.
+    pub asset_proxy: bool,
     /// rustora: a lobby without human players shows the virtual player Dummy to the master server, see `dummy`.
     pub dummy_player: bool,
 }
@@ -153,6 +156,7 @@ impl Default for ServerSettings {
             idle_timeout: 30 * 60 * 1000,
             enable_web_transport: true,
             web_transport_certificate: None,
+            asset_proxy: false,
             dummy_player: false,
         }
     }
@@ -376,6 +380,7 @@ struct WebTransportEvents {
     events: Sender<Event>,
     /// The server's start, for the arrival time of datagrams.
     start: Instant,
+    asset_proxy: bool,
 }
 
 impl SessionHandler for WebTransportEvents {
@@ -391,6 +396,16 @@ impl SessionHandler for WebTransportEvents {
             received_ms,
         });
     }
+
+    fn serves_assets(&self) -> bool {
+        self.asset_proxy
+    }
+
+    fn asset_request(&self, remote: SocketAddr, request: String, response: webtransport::AssetResponse) {
+        if self.asset_proxy {
+            AssetProxy::shared().handle(remote, request, response);
+        }
+    }
 }
 
 /// Opens the WebTransport endpoint on the UDP port with the number of the TCP port. A server without it still serves
@@ -403,7 +418,15 @@ fn start_web_transport(settings: &ServerSettings, events: Sender<Event>, start: 
         },
         None => webtransport::Certificate::SelfSigned,
     };
-    match ServerEndpoint::start(settings.listen_port, certificate, Arc::new(WebTransportEvents { events, start })) {
+    match ServerEndpoint::start(
+        settings.listen_port,
+        certificate,
+        Arc::new(WebTransportEvents {
+            events,
+            start,
+            asset_proxy: settings.asset_proxy,
+        }),
+    ) {
         Ok(endpoint) => {
             log::info!(target: "server", "WebTransport on UDP port {}", settings.listen_port);
             Some(endpoint)
