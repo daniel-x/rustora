@@ -90,6 +90,12 @@ pub fn open_with_activation_token(address: &str, token: &str) {
     log::warn!("Cannot open {address}: no program to open links with");
 }
 
+/// Opens the address like [`open`]; a browser has no activation token.
+#[cfg(target_arch = "wasm32")]
+pub fn open_with_activation_token(address: &str, _token: &str) {
+    open(address);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

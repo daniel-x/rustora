@@ -9,7 +9,8 @@
 //! simulation waits for its frames or skips building and merging them. The line counts the world ticks whose frame
 //! was not built, the frames that were merged into newer ones, the frames that were not drawn by their reason, and those whose report had not come back when the run ended.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use crate::frames::{Presented, Skip};
 

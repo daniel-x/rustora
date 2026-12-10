@@ -8,7 +8,8 @@
 use std::path::Path;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use rustora_server::mod_info::ServerMod;
 use rustora_server::server::{LocalConnector, Server, ServerSettings};

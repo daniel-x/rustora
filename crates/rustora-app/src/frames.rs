@@ -6,7 +6,8 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use rustora_render::{FrameCommands, GpuBackend, wgpu};
 

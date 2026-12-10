@@ -390,8 +390,8 @@ fn open_sound(mod_data: &Rc<ModData>, settings: &Settings) -> Rc<Sound> {
     };
     let fs = mod_data.clone();
     let read_file: rustora_engine::sequence::ReadFile = Rc::new(move |name: &str| fs.file_system.try_open(name));
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let seed = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .unwrap_or_default()
         .subsec_nanos() as i32;
     let sound = Sound::new(device, read_file, seed);
@@ -462,7 +462,7 @@ pub struct Startup<'a> {
     /// Takes the frame that `renderer` recorded and sends it to the window.
     send: &'a mut dyn FnMut(&mut Renderer),
     /// When the last frame was sent.
-    last_display: Option<std::time::Instant>,
+    last_display: Option<web_time::Instant>,
 }
 
 impl<'a> Startup<'a> {
@@ -496,7 +496,7 @@ impl<'a> Startup<'a> {
         renderer.render(camera, &[]);
         renderer.render_ui(self.window, &list);
         (self.send)(renderer);
-        self.last_display = Some(std::time::Instant::now());
+        self.last_display = Some(web_time::Instant::now());
     }
 }
 
@@ -643,9 +643,7 @@ impl ShellWorld {
     ) -> Option<ShellWorld> {
         let names = shellmaps(engine, mod_id);
         progress();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
+        let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default();
         let name = names.get(now.subsec_nanos() as usize % names.len().max(1))?;
         let package = open_map(engine, mod_id, name)?;
         let map = MapPackage::load(package.clone()).ok()?;
@@ -1065,6 +1063,7 @@ impl Client {
         let window_size = resolution;
         let resolution = effective_resolution(window_size, ui_scale);
         let script_host = Rc::new(crate::script_host::ClientScriptHost::new(assets.clone()));
+        #[cfg(feature = "lua")]
         rustora_scripting::host::set_host(script_host.clone());
         let shell = if mod_data.content_available && content.is_none() {
             ShellWorld::load(engine, support, &mod_data.manifest.id, resolution, distance, &mut progress)
@@ -1415,11 +1414,11 @@ impl Client {
             self.update_script_host();
             let lag = LagContext::new(&self.services.net.borrow(), now);
             let sample = rustora_ui::perf::PerfSample::new("tick_time");
-            let tick_started = std::time::Instant::now();
+            let tick_started = web_time::Instant::now();
             let mut ticked_world = None;
             if let Some(shell) = &mut self.shell {
                 let tick_before = shell.world.world_tick();
-                let started = std::time::Instant::now();
+                let started = web_time::Instant::now();
                 shell.tick(now, timestep, &lag);
                 let world_time = started.elapsed();
                 self.world_busy += world_time;
@@ -1606,8 +1605,8 @@ impl Client {
     /// and the game starts at once.
     fn restart_game(&mut self) {
         let mut lobby = self.services.net.borrow().session.clone();
-        lobby.global_settings.random_seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        lobby.global_settings.random_seed = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos() as i32);
         let map = lobby
             .global_settings

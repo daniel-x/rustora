@@ -2907,6 +2907,7 @@ dependencies = [
  "rustora-scripting",
  "rustora-server",
  "rustora-ui",
+ "web-time",
  "winit",
 ]
 

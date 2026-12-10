@@ -10,7 +10,8 @@ use rustora_core::hash::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use rustora_client::settings::{Settings, WindowMode};
 use rustora_render::{GpuBackend, wgpu};

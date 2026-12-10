@@ -5,7 +5,8 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use rustora_engine::world::World;
 use rustora_launch::{LoadedGame, ReplayDriver, Step};

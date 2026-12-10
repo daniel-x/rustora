@@ -146,7 +146,7 @@ pub struct Scene {
     pub after_world: usize,
     /// The smallest zoom of the viewport, for `INotifyViewportZoomExtentsChanged` traits.
     pub min_zoom: f32,
-    started: std::time::Instant,
+    started: web_time::Instant,
     /// The `ITerrainLighting` of the world while a frame is built.
     lighting: Option<Rc<dyn rustora_engine::render::ITerrainLighting>>,
 }
@@ -208,7 +208,7 @@ impl Scene {
             after_actors: 0,
             after_world: 0,
             min_zoom: 1.0,
-            started: std::time::Instant::now(),
+            started: web_time::Instant::now(),
             lighting: None,
         }
     }

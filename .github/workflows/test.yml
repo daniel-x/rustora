@@ -35,4 +35,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: >-
           cargo clippy --target wasm32-unknown-unknown --no-default-features
-          -p rustora-launch -p rustora-ui -p rustora-render -p rustora-audio -- -D warnings
+          -p rustora-app -p rustora-launch -p rustora-ui -p rustora-render -p rustora-audio -- -D warnings

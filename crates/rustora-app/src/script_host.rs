@@ -2,7 +2,9 @@
 // Copyright (c) The rustora authors. Ported from OpenRA, Copyright (c) The OpenRA Developers and Contributors.
 
 //! The client side of the script globals that reach outside the simulation: map messages, text lines,
-//! the camera and the mission text.
+//! the camera and the mission text. Without the Lua feature no script fills it, and the parts for the scripts stay
+//! unused.
+#![cfg_attr(not(feature = "lua"), allow(dead_code))]
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -11,10 +13,14 @@ use rustora_core::fieldloader::Color;
 use rustora_core::world_types::WPos;
 use rustora_engine::map::Map;
 use rustora_engine::player::PlayerRef;
+#[cfg(feature = "lua")]
 use rustora_engine::world::World;
+#[cfg(feature = "lua")]
 use rustora_scripting::host::{MessageArg, ScriptHost};
 use rustora_ui::assets::Assets;
-use rustora_ui::fluent::{MessageArg as UiArg, Messages};
+#[cfg(feature = "lua")]
+use rustora_ui::fluent::MessageArg as UiArg;
+use rustora_ui::fluent::Messages;
 use rustora_ui::net::TextNotificationPool;
 
 const WHITE: Color = Color::from_argb(255, 255, 255, 255);
@@ -96,6 +102,7 @@ impl ClientScriptHost {
     }
 }
 
+#[cfg(feature = "lua")]
 impl ScriptHost for ClientScriptHost {
     /// Loads the `FluentMessages` of the map, the map bundle of `FluentProvider`, and resets the state of the
     /// previous world.

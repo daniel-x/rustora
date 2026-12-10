@@ -13,6 +13,7 @@ mod net;
 mod palettes;
 pub mod scene;
 mod script_host;
+#[cfg(not(target_arch = "wasm32"))]
 mod single_player;
 mod snapshot;
 mod sprites;

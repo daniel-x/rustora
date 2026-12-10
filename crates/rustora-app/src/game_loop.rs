@@ -27,19 +27,27 @@
 //! for events, and waits no longer than [`GameLoop::next_wake`].
 
 use rustora_core::hash::{HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::cell::RefCell;
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::Sender;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Duration;
+use web_time::Instant;
 
 use rustora_render::Renderer;
 use rustora_ui::cursor::CursorImage;
 use rustora_ui::input::{KeyEvent as UiKeyEvent, KeyInput, Modifiers, MouseButton, MouseEvent, MouseInput, TapHistory};
-use rustora_ui::widget::{AppRequest, Clipboard};
+use rustora_ui::widget::AppRequest;
+#[cfg(not(target_arch = "wasm32"))]
+use rustora_ui::widget::Clipboard;
 use winit::event::{ElementState, KeyEvent, MouseButton as WinitButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey};
+#[cfg(not(target_arch = "wasm32"))]
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 use crate::client::{Client, Startup, VSync};
@@ -55,6 +63,7 @@ const MAX_RENDER_INTERVAL: Duration = Duration::from_millis(100);
 const BEHIND_WINDOW: Duration = Duration::from_secs(1);
 const PIXELS_PER_SCROLL_STEP: f64 = 40.0;
 /// The stack size of the simulation thread, that of the main thread on Linux.
+#[cfg(not(target_arch = "wasm32"))]
 const STACK_SIZE: usize = 8 << 20;
 
 /// The user event that wakes the main thread when the simulation thread sent it a message.
@@ -76,6 +85,7 @@ pub enum ToSim {
     /// The main thread is done with a frame.
     Presented(Presented),
     /// The window closes.
+    #[cfg(not(target_arch = "wasm32"))]
     Quit,
 }
 
@@ -359,6 +369,7 @@ impl GameLoop {
             ToSim::ScaleFactor(scale) => self.scale_factor = scale,
             ToSim::FrameTaken => {}
             ToSim::Presented(report) => self.presented(report),
+            #[cfg(not(target_arch = "wasm32"))]
             ToSim::Quit => self.quit = true,
         }
     }
@@ -477,11 +488,11 @@ impl GameLoop {
 
     fn keyboard(&mut self, event: &KeyEvent) {
         self.flush_motion();
-        if let Some(name) = key_name(&event.key_without_modifiers(), event.location) {
+        if let Some(name) = key_name(&key_without_modifiers(event), event.location) {
             self.key_press(event.state, name, event.repeat);
         }
         if event.state == ElementState::Pressed
-            && let Some(text) = event.text_with_all_modifiers().filter(|t| !t.chars().any(char::is_control))
+            && let Some(text) = text_with_all_modifiers(event).filter(|t| !t.chars().any(char::is_control))
         {
             self.client.ui.handle_text(text);
         }
@@ -869,6 +880,34 @@ fn to_modifiers(state: ModifiersState) -> Modifiers {
         alt: state.alt_key(),
         meta: state.super_key(),
     }
+}
+
+/// The key of `event` as if no modifier was held.
+#[cfg(not(target_arch = "wasm32"))]
+fn key_without_modifiers(event: &KeyEvent) -> Key {
+    event.key_without_modifiers()
+}
+
+/// The key of `event` as if no modifier was held. Browsers report the key with the modifiers only, so a character
+/// key goes to lower case.
+#[cfg(target_arch = "wasm32")]
+fn key_without_modifiers(event: &KeyEvent) -> Key {
+    match &event.logical_key {
+        Key::Character(c) => Key::Character(c.to_lowercase().into()),
+        key => key.clone(),
+    }
+}
+
+/// The text that `event` enters.
+#[cfg(not(target_arch = "wasm32"))]
+fn text_with_all_modifiers(event: &KeyEvent) -> Option<&str> {
+    event.text_with_all_modifiers()
+}
+
+/// The text that `event` enters.
+#[cfg(target_arch = "wasm32")]
+fn text_with_all_modifiers(event: &KeyEvent) -> Option<&str> {
+    event.text.as_deref()
 }
 
 #[cfg(test)]
