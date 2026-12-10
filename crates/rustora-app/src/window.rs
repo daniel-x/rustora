@@ -362,7 +362,8 @@ impl App {
         self.start_sim();
     }
 
-    /// Starts the simulation at the size of the canvas once it has one.
+    /// Starts the simulation at the size of the canvas once it has one. It runs in `about_to_wait`: during a resize
+    /// event winit still holds the canvas, which the start asks for its scale factor.
     #[cfg(target_arch = "wasm32")]
     fn start_sim_at_canvas_size(&mut self) {
         let Some(gpu) = &self.gpu else { return };
@@ -604,8 +605,6 @@ impl App {
                     let size = (s.config.width, s.config.height);
                     self.send(ToSim::Resized(size));
                 }
-                #[cfg(target_arch = "wasm32")]
-                self.start_sim_at_canvas_size();
             }
             WindowEvent::Occluded(occluded) => {
                 self.suspended = occluded;
@@ -633,6 +632,8 @@ impl App {
     /// thread runs on; a stalled redraw is requested again every [`STALLED_REDRAW_INTERVAL`]. Links that waited too long
     /// for an activation token open.
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        #[cfg(target_arch = "wasm32")]
+        self.start_sim_at_canvas_size();
         let sim_wake = self.step_inline(el);
         let now = Instant::now();
         self.open_overdue_links(now);
