@@ -255,15 +255,20 @@ impl ApplicationHandler<Wake> for Launcher {
     }
 }
 
-/// Creates the window. In a browser, its canvas goes at the end of the page body.
+/// Creates the window. In a browser, its canvas goes at the end of the page body, and the style of the page sets its
+/// size.
 fn create_window(el: &ActiveEventLoop, size: (u32, u32), fullscreen: Option<Fullscreen>) -> Arc<Window> {
-    let attributes = Window::default_attributes()
-        .with_title("rustora")
+    let attributes = Window::default_attributes().with_title("rustora");
+    #[cfg(not(target_arch = "wasm32"))]
+    let attributes = attributes
         .with_resizable(false)
         .with_fullscreen(fullscreen)
         .with_inner_size(winit::dpi::PhysicalSize::new(size.0, size.1));
     #[cfg(target_arch = "wasm32")]
-    let attributes = winit::platform::web::WindowAttributesExtWebSys::with_append(attributes, true);
+    let attributes = {
+        let _ = (size, fullscreen);
+        winit::platform::web::WindowAttributesExtWebSys::with_append(attributes, true)
+    };
     Arc::new(el.create_window(attributes).expect("create window"))
 }
 
@@ -335,8 +340,12 @@ impl App {
         }
     }
 
-    /// Shows a black frame and starts the simulation.
+    /// Shows a black frame and starts the simulation. In a browser the game takes the size of the canvas.
     fn gpu_ready(&mut self, mut gpu: Gpu) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.size = (gpu.surface.config.width, gpu.surface.config.height);
+        }
         let window = gpu.window.clone();
         gpu.surface.present_black(|| window.pre_present_notify());
         self.gpu = Some(gpu);
