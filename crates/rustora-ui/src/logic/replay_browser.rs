@@ -326,7 +326,7 @@ impl Browser {
             && service.settings.borrow().game.allow_downloading
             && self.map.borrow().as_ref().is_none_or(|m| m.status == MapStatus::Unavailable)
         {
-            service.map_repository.query(&service.maps, [uid]);
+            service.map_repository.query(&service.maps, &service.net, [uid]);
         }
         let time = format_time(info.duration_seconds() as i32, 1000);
         *self.duration.borrow_mut() = message_with(ui, "label-duration", &[("time", MessageArg::Text(&time))]);

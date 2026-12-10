@@ -129,7 +129,7 @@ impl Lobby {
             if map.status == MapStatus::Available {
                 self.net.borrow_mut().command("state NotReady");
             } else if map.status != MapStatus::DownloadAvailable && service.settings.borrow().game.allow_downloading {
-                service.map_repository.query(&service.maps, [uid.as_str()]);
+                service.map_repository.query(&service.maps, &service.net, [uid.as_str()]);
             }
         }
         if !uid_changed && !became_available {

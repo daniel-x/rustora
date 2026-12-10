@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 
+use rustora_net::assets::AssetEndpoint;
 use rustora_net::stream::ByteStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -167,6 +168,9 @@ pub struct NetworkConnection {
     server: String,
     /// The last received packets as sender, length and the start of the data in hex.
     recent: VecDeque<(i32, usize, String)>,
+    /// rustora: the asset session of a server that offers WebTransport, which answers the map queries and map
+    /// downloads of its lobby.
+    asset_endpoint: Option<AssetEndpoint>,
 }
 
 /// Closes the stream, so the server notices at once that the client left.
@@ -198,7 +202,7 @@ impl NetworkConnection {
             .and_then(|length| read_frame_after_length(&mut stream, length))
             .ok();
         let offer = first.as_ref().and_then(|(from, data)| web_transport_offer(*from, data));
-        let upgraded = offer.and_then(|(port, hash)| {
+        let endpoint = offer.map(|(port, hash)| {
             let host = match &hash {
                 Some(_) => stream
                     .peer_addr()
@@ -206,7 +210,14 @@ impl NetworkConnection {
                     .unwrap_or_else(|_| host_of(address).into()),
                 None => host_of(address).to_string(),
             };
-            NetworkConnection::connect_web_transport(&host, port, hash.as_deref())
+            AssetEndpoint {
+                host,
+                port,
+                certificate_hash: hash,
+            }
+        });
+        let upgraded = endpoint.as_ref().and_then(|e| {
+            NetworkConnection::connect_web_transport(&e.host, e.port, e.certificate_hash.as_deref())
                 .inspect_err(|e| log::info!(target: "client", "Staying on TCP: {e}"))
                 .ok()
         });
@@ -218,6 +229,7 @@ impl NetworkConnection {
             None => NetworkConnection::start(Box::new(stream), client_id, first.into_iter().collect())?,
         };
         connection.server = address.to_string();
+        connection.asset_endpoint = endpoint;
         Ok(connection)
     }
 
@@ -288,7 +300,13 @@ impl NetworkConnection {
             recorder: None,
             server: String::new(),
             recent: VecDeque::new(),
+            asset_endpoint: None,
         }
+    }
+
+    /// The asset session of the server, if it offers WebTransport.
+    pub fn asset_endpoint(&self) -> Option<&AssetEndpoint> {
+        self.asset_endpoint.as_ref()
     }
 
     /// Logs a packet from client `from` that does not follow the protocol, with the packets before it.

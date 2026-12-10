@@ -403,7 +403,7 @@ impl SessionHandler for WebTransportEvents {
     }
 
     fn asset_request(&self, remote: SocketAddr, request: String, response: webtransport::AssetResponse) {
-        if rustora_net::assets::map_download_uid(&request).is_some() {
+        if rustora_net::assets::map_download_uid(&request).is_some() || rustora_net::assets::map_query_uids(&request).is_some() {
             let _ = self.events.send(Event::MapRequest {
                 remote,
                 url: request,
@@ -791,8 +791,13 @@ impl Server {
                 self.accept_connection(Box::new(s.stream), ClientOrigin::Network(s.remote), Some(datagrams));
             }
             Event::MapRequest { remote, url, response } => {
-                let file = rustora_net::assets::map_download_uid(&url).and_then(|uid| self.game_mod.map_file(uid));
-                map_files::serve(remote, url, file, self.settings.asset_proxy, response);
+                let answer = match rustora_net::assets::map_query_uids(&url) {
+                    Some(uids) => self.game_mod.map_details(&uids).map(map_files::Answer::Details),
+                    None => rustora_net::assets::map_download_uid(&url)
+                        .and_then(|uid| self.game_mod.map_file(uid))
+                        .map(map_files::Answer::File),
+                };
+                map_files::serve(remote, url, answer, self.settings.asset_proxy, response);
             }
             Event::Datagram {
                 session,

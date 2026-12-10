@@ -267,7 +267,7 @@ pub fn create(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<RefCell<dy
             if status == MapStatus::DownloadError {
                 install(ui, &m.uid);
             } else if status == MapStatus::Unavailable {
-                services.map_repository.query(&services.maps, [m.uid.as_str()]);
+                services.map_repository.query(&services.maps, &services.net, [m.uid.as_str()]);
             }
         })
     };

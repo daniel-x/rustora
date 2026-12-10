@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) The rustora authors.
 
-//! rustora: web clients download the maps of a server on its asset session (`docs/webtransport-protocol.md`), which
-//! OpenRA does not have. A request is the map repository's download URL of the map; the server answers it from its
-//! own map package, or passes it on to the map repository with `--asset-proxy`.
+//! rustora: clients in the lobby of a server query and download its maps on its asset session
+//! (`docs/webtransport-protocol.md`), which OpenRA does not have. A request is the map repository's URL of a map
+//! details query or a map download; the server answers it from its own map packages, or passes it on to the map
+//! repository with `--asset-proxy` when it knows none of the maps.
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -20,13 +21,25 @@ const MAX_SENDS: usize = 10;
 
 static SENDING: AtomicUsize = AtomicUsize::new(0);
 
-/// Answers the map request `url` of `remote` with `file`, the server's package of the map. Without one, a server with
-/// `asset_proxy` passes the request on to the map repository, and others answer [`STATUS_NOT_FOUND`].
-pub fn serve(remote: SocketAddr, url: String, file: Option<PathBuf>, asset_proxy: bool, response: AssetResponse) {
-    match file {
+/// The server's own answer to a map request.
+pub enum Answer {
+    /// The package file of the requested map.
+    File(PathBuf),
+    /// The map details of the known maps of a query.
+    Details(String),
+}
+
+/// Answers the map request `url` of `remote` with `answer`. Without one, a server with `asset_proxy` passes the
+/// request on to the map repository, and others answer [`STATUS_NOT_FOUND`].
+pub fn serve(remote: SocketAddr, url: String, answer: Option<Answer>, asset_proxy: bool, response: AssetResponse) {
+    match answer {
         None if asset_proxy => AssetProxy::shared().handle(remote, url, response),
         None => answer_status(response, STATUS_NOT_FOUND),
-        Some(path) => spawn(move || send_file(remote, &path, response)),
+        Some(Answer::File(path)) => spawn(move || send_file(remote, &path, response)),
+        Some(Answer::Details(text)) => spawn(move || {
+            let mut response = response;
+            let _ = write_status(&mut response, STATUS_OK, text.len() as u64).and_then(|()| response.write_all(text.as_bytes()));
+        }),
     }
 }
 

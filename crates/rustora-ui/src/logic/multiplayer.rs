@@ -279,7 +279,7 @@ impl ServerList {
                 .iter()
                 .filter(|e| !e.filtered(filters))
                 .filter_map(|e| e.game.map.as_deref());
-            service.map_repository.query(&service.maps, uids);
+            service.map_repository.query(&service.maps, &service.net, uids);
         }
         for row in rows {
             ui.add_child(self.server_list, row);

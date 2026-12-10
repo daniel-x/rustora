@@ -53,6 +53,42 @@ pub const MAX_MAPS_PER_QUERY: usize = 50;
 /// The largest answer of the map repository that the proxy passes on.
 pub const MAX_MAP_SIZE: u64 = 16 << 20;
 
+/// The asset session of a game server (`docs/webtransport-protocol.md`), which answers map queries and map
+/// downloads from the server's own maps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetEndpoint {
+    pub host: String,
+    pub port: u16,
+    /// The hex SHA-256 hash of a self-signed certificate, `None` for a certificate that the system trusts.
+    pub certificate_hash: Option<String>,
+}
+
+impl AssetEndpoint {
+    /// `host:port`, with brackets around an IPv6 host.
+    pub fn address(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+/// The content of an asset response (`status:u8, length:u64` and the content), or why there is none.
+pub fn parse_response(response: &[u8]) -> Result<Vec<u8>, String> {
+    let (head, body) = response.split_at_checked(9).ok_or("the response broke off")?;
+    let length = u64::from_le_bytes(head[1..].try_into().unwrap_or_default());
+    match head[0] {
+        0 if body.len() as u64 == length => Ok(body.to_vec()),
+        0 => Err("the response broke off".to_string()),
+        1 => Err("denied".to_string()),
+        2 => Err("busy".to_string()),
+        3 => Err("the upstream server failed".to_string()),
+        4 => Err("not found".to_string()),
+        status => Err(format!("status {status}")),
+    }
+}
+
 /// A query of map details (`hash/<uid>,<uid>/yaml`) or a map download (`<uid>`) of the map repository; a map uid is a
 /// SHA1 in lower case hex.
 pub fn is_map_url(url: &str) -> bool {
@@ -73,6 +109,14 @@ pub fn is_map_url_of(repository: &str, url: &str) -> bool {
 /// The uid of a map download URL of the map repository, which a game server answers from its own maps.
 pub fn map_download_uid(url: &str) -> Option<&str> {
     url.strip_prefix(MAP_REPOSITORY).filter(|uid| is_map_uid(uid))
+}
+
+/// The uids of a map details query URL of the map repository, which a game server answers from its own maps.
+pub fn map_query_uids(url: &str) -> Option<Vec<&str>> {
+    url.strip_prefix(MAP_REPOSITORY)
+        .filter(|_| is_map_url(url))
+        .and_then(|rest| rest.strip_prefix("hash/")?.strip_suffix("/yaml"))
+        .map(|list| list.split(',').collect())
 }
 
 fn is_map_uid(s: &str) -> bool {
@@ -153,5 +197,17 @@ mod tests {
         assert!(!is_map_url(&format!("https://example.com/map/{uid}")));
         assert_eq!(map_download_uid(&format!("{MAP_REPOSITORY}{uid}")), Some(uid));
         assert_eq!(map_download_uid(&format!("{MAP_REPOSITORY}hash/{uid}/yaml")), None);
+        assert_eq!(
+            map_query_uids(&format!("{MAP_REPOSITORY}hash/{uid},{uid}/yaml")),
+            Some(vec![uid, uid])
+        );
+        assert_eq!(map_query_uids(&format!("{MAP_REPOSITORY}{uid}")), None);
+    }
+
+    #[test]
+    fn responses_carry_status_and_length() {
+        assert_eq!(parse_response(&[0, 2, 0, 0, 0, 0, 0, 0, 0, 7, 8]), Ok(vec![7, 8]));
+        assert!(parse_response(&[0, 3, 0, 0, 0, 0, 0, 0, 0, 7, 8]).is_err());
+        assert_eq!(parse_response(&[4, 0, 0, 0, 0, 0, 0, 0, 0]), Err("not found".to_string()));
     }
 }

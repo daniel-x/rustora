@@ -135,6 +135,9 @@ pub struct NetState {
     pub authentication_failed: bool,
     pub error_message: Option<String>,
     pub server_map_pool: Option<Vec<String>>,
+    /// rustora: the asset session of the connected server, which answers the map queries and map downloads of its
+    /// lobby; `None` for a server without WebTransport, such as an OpenRA server.
+    pub asset_endpoint: Option<rustora_net::assets::AssetEndpoint>,
     /// The software of the clients that announced it, from rustora's `SyncClientSoftware` extension. Others count
     /// as OpenRA.
     pub client_software: rustora_core::hash::HashMap<i32, String>,

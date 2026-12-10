@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 
+use rustora_net::assets::AssetEndpoint;
 use rustora_net::compact::{EntryReceiver, TickSender};
 use rustora_net::handshake::HANDSHAKE_PROTOCOL;
 use rustora_net::webtransport::{self, Event};
@@ -38,6 +39,7 @@ struct Parser {
     datagrams: Sender<Vec<u8>>,
     alive: Arc<AtomicBool>,
     server: String,
+    endpoint: AssetEndpoint,
 }
 
 fn le_i32(bytes: &[u8]) -> i32 {
@@ -101,6 +103,7 @@ impl Parser {
         let Some(pending) = self.pending.borrow_mut().take() else { return };
         let mut connection = NetworkConnection::assemble(Box::new(pending.stream), client_id, pending.received, self.alive.clone());
         connection.server = self.server.clone();
+        connection.asset_endpoint = Some(self.endpoint.clone());
         connection.datagrams = Some(Datagrams {
             link: pending.link,
             received: pending.datagrams,
@@ -142,6 +145,11 @@ impl NetworkConnection {
             datagrams: datagram_sender,
             alive: Arc::new(AtomicBool::new(true)),
             server: address.to_string(),
+            endpoint: AssetEndpoint {
+                host: host_of(address).to_string(),
+                port,
+                certificate_hash: None,
+            },
         };
         let events = Box::new(move |event| parser.event(event));
         let Some((stream, link)) = webtransport::open(host_of(address), port, None, events) else {

@@ -12,11 +12,17 @@ use rustora_client::map_cache::{MapCache, MapStatus};
 use rustora_core::miniyaml::MiniYaml;
 use rustora_net::web;
 
+use rustora_net::assets::{self, AssetEndpoint};
+
 use crate::logic::services;
+use crate::net::{ConnectionState, Net, NetState};
 use crate::widget::Ui;
 
 /// `MapCache.QueryRemoteMapDetails` asks for at most this many maps per request.
 const QUERY_BATCH_SIZE: usize = 50;
+/// How long a request to the asset session of the game server may take.
+#[cfg(not(target_arch = "wasm32"))]
+const SERVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 enum Event {
     Details {
@@ -59,8 +65,9 @@ impl MapRepository {
         }
     }
 
-    /// `QueryRemoteMapDetails`: asks the repository for the maps among `uids` that are unavailable.
-    pub fn query<'a>(&self, maps: &RefCell<MapCache>, uids: impl IntoIterator<Item = &'a str>) {
+    /// `QueryRemoteMapDetails`: asks for the details of the maps among `uids` that are unavailable. rustora: a client
+    /// connected to a server with an asset session asks that server, which answers from its own maps.
+    pub fn query<'a>(&self, maps: &RefCell<MapCache>, net: &Net, uids: impl IntoIterator<Item = &'a str>) {
         let mut cache = maps.borrow_mut();
         let mut seen = HashSet::default();
         let query: Vec<String> = uids
@@ -75,41 +82,22 @@ impl MapRepository {
         for uid in &query {
             cache.update_remote_search(uid, MapStatus::Searching, None);
         }
-        let (url, sender) = (self.url.clone(), self.sender.clone());
-        #[cfg(target_arch = "wasm32")]
+        let server = game_server(&net.borrow());
         for batch in query.chunks(QUERY_BATCH_SIZE) {
-            let (sender, batch) = (sender.clone(), batch.to_vec());
-            let request = format!("{url}hash/{}/yaml", batch.join(","));
-            fetch_from_repository(request, Box::new(|_, _| {}), move |result| {
-                let result = result.map(|body| String::from_utf8_lossy(&body).into_owned());
+            let (sender, batch) = (self.sender.clone(), batch.to_vec());
+            let path = format!("hash/{}/yaml", batch.join(","));
+            request(server.clone(), &self.url, path, None, move |result| {
+                let result = result.map(|(_, body)| String::from_utf8_lossy(&body).into_owned());
                 if let Err(e) = &result {
                     log::debug!("Remote map query failed with error: {e}");
                 }
                 let _ = sender.send(Event::Details { batch, result });
             });
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        rustora_core::task::spawn("map repository", move || {
-            for batch in query.chunks(QUERY_BATCH_SIZE) {
-                let request = format!("{url}hash/{}/yaml", batch.join(","));
-                let result = web::get(&request);
-                if let Err(e) = &result {
-                    log::debug!("Remote map query failed with error: {e}");
-                }
-                if sender
-                    .send(Event::Details {
-                        batch: batch.to_vec(),
-                        result,
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        });
     }
 
-    /// `MapPreview.Install`: downloads the map `uid` and runs `on_success` after it is installed.
+    /// `MapPreview.Install`: downloads the map `uid` and runs `on_success` after it is installed. rustora: a client
+    /// connected to a server with an asset session downloads the map from that server.
     pub fn install(&self, ui: &Ui, uid: &str, on_success: Option<Box<dyn FnOnce(&mut Ui)>>) {
         let services = services(ui);
         if !services.settings.borrow().game.allow_downloading {
@@ -127,67 +115,23 @@ impl MapRepository {
         if let Some(on_success) = on_success {
             self.on_installed.borrow_mut().entry(uid.to_string()).or_default().push(on_success);
         }
-        let (url, sender, uid) = (format!("{}{uid}", self.url), self.sender.clone(), uid.to_string());
-        #[cfg(target_arch = "wasm32")]
-        {
-            let game_server = game_server(&services.net.borrow());
-            let progress_sender = sender.clone();
-            let progress_uid = uid.clone();
-            let progress = move || -> rustora_net::assets::Progress {
-                let (sender, uid) = (progress_sender.clone(), progress_uid.clone());
-                Box::new(move |received: u64, total: Option<u64>| {
-                    let _ = sender.send(Event::Progress {
-                        uid: uid.clone(),
-                        bytes: total.unwrap_or(0) as i64,
-                        percentage: total.filter(|&t| t > 0).map_or(0, |t| (received * 100 / t) as i32),
-                    });
-                })
-            };
-            let request = format!("{}{uid}", rustora_net::assets::MAP_REPOSITORY);
-            let repository_url = url.clone();
-            let done = move |result: Result<Vec<u8>, String>| {
-                let result = result
-                    .map(|data| (format!("{uid}.oramap"), data))
-                    .map_err(|e| format!("{repository_url}: {e}"));
-                let _ = sender.send(Event::Downloaded { uid, result });
-            };
-            match game_server {
-                Some(server) => {
-                    rustora_net::assets::fetch_from(
-                        server.clone(),
-                        request,
-                        progress(),
-                        Box::new(move |result| match result {
-                            Ok(data) => done(Ok(data)),
-                            Err(e) => {
-                                log::info!("The game server {server} has no map download: {e}");
-                                fetch_from_repository(url, progress(), done);
-                            }
-                        }),
-                    );
-                }
-                None => fetch_from_repository(url, progress(), done),
+        let (sender, uid) = (self.sender.clone(), uid.to_string());
+        let (progress_sender, progress_uid) = (sender.clone(), uid.clone());
+        let last = std::cell::Cell::new((-1i64, -1i32));
+        let progress: Progress = Box::new(move |received: u64, total: Option<u64>| {
+            let bytes = total.unwrap_or(0) as i64;
+            let percentage = total.filter(|&t| t > 0).map_or(0, |t| (received * 100 / t) as i32);
+            if last.replace((bytes, percentage)) != (bytes, percentage) {
+                let _ = progress_sender.send(Event::Progress {
+                    uid: progress_uid.clone(),
+                    bytes,
+                    percentage,
+                });
             }
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        rustora_core::task::spawn("map repository", move || {
-            let last = std::cell::Cell::new((-1i64, -1i32));
-            let progress = |received: u64, total: Option<u64>| {
-                let bytes = total.unwrap_or(0) as i64;
-                let percentage = total.filter(|&t| t > 0).map_or(0, |t| (received * 100 / t) as i32);
-                if last.replace((bytes, percentage)) != (bytes, percentage) {
-                    let _ = sender.send(Event::Progress {
-                        uid: uid.clone(),
-                        bytes,
-                        percentage,
-                    });
-                }
-            };
-            let result = match web::download_file(&url, &progress) {
-                Ok((Some(filename), data)) => Ok((filename, data)),
-                Ok((None, _)) => Err(format!("{url}: map not found")),
-                Err(e) => Err(format!("{url}: {e:?}")),
-            };
+        });
+        let server = game_server(&services.net.borrow());
+        request(server, &self.url, uid.clone(), Some(progress), move |result| {
+            let result = result.map(|(filename, data)| (filename.unwrap_or_else(|| format!("{uid}.oramap")), data));
             let _ = sender.send(Event::Downloaded { uid, result });
         });
     }
@@ -249,12 +193,79 @@ impl MapRepository {
     }
 }
 
-/// The server of the lobby or game that the client is connected to, which web clients ask for its maps first.
+/// The asset session of the server that the client is connected to, which answers the map queries and map downloads
+/// of its lobby.
+fn game_server(net: &NetState) -> Option<AssetEndpoint> {
+    (net.connection_state == ConnectionState::Connected)
+        .then(|| net.asset_endpoint.clone())
+        .flatten()
+}
+
+/// Reports the bytes read so far and the size of the file, if known.
+type Progress = Box<dyn Fn(u64, Option<u64>) + Send>;
+
+/// The body of an answer and, for a map download from the repository on the desktop, the file name of the map.
+type Fetched = Result<(Option<String>, Vec<u8>), String>;
+
+/// Requests `path` below the map repository: from the asset session of `server`, or else from the repository at
+/// `repository`. A request with `progress` is a map download.
+#[cfg(not(target_arch = "wasm32"))]
+fn request(
+    server: Option<AssetEndpoint>,
+    repository: &str,
+    path: String,
+    progress: Option<Progress>,
+    done: impl FnOnce(Fetched) + Send + 'static,
+) {
+    let url = format!("{repository}{path}");
+    rustora_core::task::spawn("map repository", move || {
+        let result = match (&server, progress) {
+            (Some(server), _) => {
+                let request = format!("{}{path}", assets::MAP_REPOSITORY);
+                let certificate_hash = server.certificate_hash.as_deref();
+                rustora_net::webtransport::request_asset(&server.host, server.port, certificate_hash, &request, SERVER_TIMEOUT)
+                    .and_then(|response| assets::parse_response(&response))
+                    .map(|data| (None, data))
+                    .map_err(|e| format!("{}: {e}", server.address()))
+            }
+            (None, Some(progress)) => match web::download_file(&url, &|received, total| progress(received, total)) {
+                Ok((Some(filename), data)) => Ok((Some(filename), data)),
+                Ok((None, _)) => Err(format!("{url}: map not found")),
+                Err(e) => Err(format!("{url}: {e:?}")),
+            },
+            (None, None) => web::get(&url).map(|text| (None, text.into_bytes())),
+        };
+        done(result);
+    });
+}
+
+/// Requests `path` below the map repository: from the asset session of `server`, or else from the repository at
+/// `repository`. A browser cannot read the file name of a download from another site.
 #[cfg(target_arch = "wasm32")]
-fn game_server(net: &crate::net::NetState) -> Option<String> {
-    match (&net.target, net.connection_state) {
-        (crate::net::JoinTarget::Address(address), crate::net::ConnectionState::Connected) if !address.is_empty() => Some(address.clone()),
-        _ => None,
+fn request(
+    server: Option<AssetEndpoint>,
+    repository: &str,
+    path: String,
+    progress: Option<Progress>,
+    done: impl FnOnce(Fetched) + Send + 'static,
+) {
+    let progress: assets::Progress = match progress {
+        Some(progress) => progress,
+        None => Box::new(|_, _| {}),
+    };
+    let done = move |result: Result<Vec<u8>, String>| done(result.map(|data| (None, data)));
+    match server {
+        Some(server) => {
+            let address = server.address();
+            let request = format!("{}{path}", assets::MAP_REPOSITORY);
+            assets::fetch_from(
+                address.clone(),
+                request,
+                progress,
+                Box::new(move |r| done(r.map_err(|e| format!("{address}: {e}")))),
+            );
+        }
+        None => fetch_from_repository(format!("{repository}{path}"), progress, done),
     }
 }
 

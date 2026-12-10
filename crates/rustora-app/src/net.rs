@@ -496,6 +496,7 @@ impl NetClient {
                     connection.start_recording(directory, timestamped_filename(&manifest.id, ""));
                     let mut net = self.net.borrow_mut();
                     net.local_client_id = connection.local_client_id();
+                    net.asset_endpoint = connection.asset_endpoint().cloned();
                     net.connection_state = ConnectionState::Connected;
                     net.user_acted(run_time);
                     self.connection = Some(connection);

@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use rustora_core::hash::IndexMap;
+use rustora_core::miniyaml::{MiniYaml, MiniYamlNode, nodes_to_string};
 use rustora_fs::{Package, Platform};
 pub use rustora_game::lobby_rules::{GameSpeed, MAP_STATUS_UNSAFE_CUSTOM_RULES, MapInfo};
 use rustora_game::lobby_rules::{MAP_STATUS_INCOMPATIBLE, ModLobbyRules, custom_rules_error};
@@ -159,6 +160,73 @@ impl ServerMod {
         path.is_file().then_some(path)
     }
 
+    /// rustora: the answer of the map repository to a map details query (`hash/<uid>,<uid>/yaml`) for the known maps
+    /// among `uids`, made from the server's own packages, so that clients in its lobby need no map repository. It
+    /// holds the fields that `MapPreview.UpdateRemoteSearch` reads. `None` when the server knows none of the maps.
+    pub fn map_details(&self, uids: &[&str]) -> Option<String> {
+        let mut nodes = Vec::new();
+        for uid in uids {
+            let Some((package, map)) = self.maps.get(*uid).and_then(|e| e.open(&self.data)) else {
+                continue;
+            };
+            nodes.push(MiniYamlNode::new(
+                uid.to_string(),
+                MiniYaml::new(None, self.map_detail_nodes(&package, &map)),
+            ));
+        }
+        (!nodes.is_empty()).then(|| nodes_to_string(&nodes))
+    }
+
+    fn map_detail_nodes(&self, package: &Arc<dyn Package>, map: &MapPackage) -> Vec<MiniYamlNode> {
+        use base64::Engine;
+        let get = |key: &str| map.section(key).map_or("", |v| v.value_str()).to_string();
+        let base64 = |data: &[u8]| base64::engine::general_purpose::STANDARD.encode(data);
+        let players = map.section_nodes("Players");
+        let playable = players
+            .iter()
+            .filter(|p| {
+                p.value
+                    .nodes
+                    .iter()
+                    .any(|n| n.key == "Playable" && n.value.value_str().eq_ignore_ascii_case("true"))
+            })
+            .count();
+        let spawn_points: Vec<&str> = map
+            .section_nodes("Actors")
+            .iter()
+            .filter(|a| a.value.value_str() == "mpspawn")
+            .filter_map(|a| a.value.nodes.iter().find(|n| n.key == "Location").map(|n| n.value.value_str()))
+            .collect();
+        let grid_type = self
+            .data
+            .manifest
+            .section("MapGrid")
+            .and_then(|g| g.nodes.iter().find(|n| n.key == "Type"))
+            .map_or("Rectangular", |n| n.value.value_str());
+        let mut fields = vec![
+            ("title", get("Title")),
+            ("author", get("Author")),
+            ("players", playable.to_string()),
+            ("game_mod", get("RequiresMod")),
+            ("map_hash", map.uid.clone()),
+            ("bounds", get("Bounds")),
+            ("spawnpoints", spawn_points.join(", ")),
+            ("tileset", get("Tileset")),
+            ("downloading", "True".to_string()),
+            ("mapformat", map.format.to_string()),
+            ("map_grid_type", grid_type.to_string()),
+            ("categories", get("Categories")),
+            ("players_block", base64(nodes_to_string(players).as_bytes())),
+        ];
+        if let Some(png) = package.get("map.png") {
+            fields.push(("minimap", base64(&png)));
+        }
+        fields
+            .into_iter()
+            .map(|(key, value)| MiniYamlNode::new(key.to_string(), MiniYaml::new(Some(value), Vec::new())))
+            .collect()
+    }
+
     /// Whether the map `uid` is known, after a rescan if it is not.
     pub fn map_exists(&mut self, uid: &str) -> bool {
         if !self.maps.contains_key(uid) {
@@ -233,5 +301,44 @@ mod tests {
         assert!(broken_world.mission.is_none(), "the world actor comes from the mod");
         assert!(!broken_world.options.is_empty());
         std::fs::remove_dir_all(&support).unwrap();
+    }
+
+    #[test]
+    fn map_details_answer_like_the_map_repository() {
+        use base64::Engine;
+        let engine = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        if !engine.join("mods/ra/mod.yaml").exists() {
+            return;
+        }
+        let support = std::env::temp_dir().join(format!("rustora-map-details-test-{}", std::process::id()));
+        let mut game_mod = ServerMod::load(&engine, support.to_str().unwrap(), "ra", &[]).unwrap();
+        let uid = game_mod.resolve_map("ascent.oramap").unwrap();
+        let unknown = "0".repeat(40);
+        assert_eq!(game_mod.map_details(&[&unknown]), None);
+        assert!(game_mod.map_file(&uid).is_some());
+
+        let text = game_mod.map_details(&[&uid, &unknown]).unwrap();
+        let nodes = MiniYaml::from_str(&text, "details", true).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].key, uid);
+        let get = |key: &str| {
+            nodes[0]
+                .value
+                .nodes
+                .iter()
+                .find(|n| n.key == key)
+                .map(|n| n.value.value_str().to_string())
+        };
+        assert_eq!(get("downloading").as_deref(), Some("True"));
+        assert_eq!(get("game_mod").as_deref(), Some("ra"));
+        assert!(!get("title").unwrap().is_empty());
+        let players: usize = get("players").unwrap().parse().unwrap();
+        let spawns = get("spawnpoints").unwrap().split(',').count();
+        assert_eq!((players > 0, spawns), (true, players * 2));
+        let block = base64::engine::general_purpose::STANDARD
+            .decode(get("players_block").unwrap())
+            .unwrap();
+        assert!(String::from_utf8(block).unwrap().contains("PlayerReference@"));
+        let _ = std::fs::remove_dir_all(&support);
     }
 }

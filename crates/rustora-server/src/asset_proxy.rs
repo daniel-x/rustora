@@ -23,7 +23,7 @@ pub const STATUS_DENIED: u8 = 1;
 pub const STATUS_BUSY: u8 = 2;
 /// The upstream server failed, redirected to a URL off the whitelist or sent a file of another size.
 pub const STATUS_UPSTREAM_FAILED: u8 = 3;
-/// The server has no map with the requested uid and passes no map downloads on.
+/// The server knows none of the requested maps and passes no map requests on.
 pub const STATUS_NOT_FOUND: u8 = 4;
 
 const MAX_DOWNLOADS: usize = 10;
