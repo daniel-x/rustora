@@ -21,11 +21,30 @@ use crate::widgets::LabelWidget;
 /// The engine credits: the `AUTHORS` file of rustora, which includes the list of the OpenRA authors.
 const ENGINE_CREDITS: &str = include_str!("../../../../AUTHORS");
 
+/// Where the list of the OpenRA authors starts in [`ENGINE_CREDITS`]; [`WEB_VERSION_NOTE`] goes before it.
+const OPENRA_AUTHORS_START: &str = "rustora is derived from the work of the OpenRA developers";
+
+/// rustora: how the web version gets the game assets.
+const WEB_VERSION_NOTE: &str = "\
+In the web version, the game assets are downloaded from the mirrors of OpenRA, with the rustora servers as proxy \
+servers. The proxy servers do not store non-distributable content such as the game assets; they cache it in RAM \
+only.
+
+";
+
+/// [`ENGINE_CREDITS`] with [`WEB_VERSION_NOTE`] after the rustora authors.
+fn engine_credits() -> String {
+    match ENGINE_CREDITS.find(OPENRA_AUTHORS_START) {
+        Some(at) => format!("{}{WEB_VERSION_NOTE}{}", &ENGINE_CREDITS[..at], &ENGINE_CREDITS[at..]),
+        None => format!("{ENGINE_CREDITS}\n{WEB_VERSION_NOTE}"),
+    }
+}
+
 /// `IntroductionPromptLogic.IntroductionVersion`.
 const INTRODUCTION_VERSION: i32 = 1;
 
 /// `CreditsLogic`. Only the engine tab exists, as `ModCredits.ModCreditsFile` is not set in the RA mod, so the tabs
-/// stay hidden.
+/// stay hidden. rustora: the main menu opens it too.
 pub fn credits(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<RefCell<dyn ChromeLogic>> {
     let panel = ui.child(widget, "CREDITS_PANEL");
     let on_exit = args.action("onExit");
@@ -38,7 +57,10 @@ pub fn credits(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<RefCell<d
     ui.set_visible_fn(tabs, || false);
     let scroll_panel = ui.child(panel, "CREDITS_DISPLAY");
     let template = ui.child(scroll_panel, "CREDITS_TEMPLATE");
-    let lines = ENGINE_CREDITS.replace("\r\n", "\n").replace('\t', "    ").replace('*', "\u{2022}");
+    let lines = engine_credits()
+        .replace("\r\n", "\n")
+        .replace('\t', "    ")
+        .replace('*', "\u{2022}");
     let label = ui.clone_widget(template);
     ui.remove_children(scroll_panel);
     ui.label(label).get_text = Some(Rc::new(move || lines.clone()));

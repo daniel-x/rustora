@@ -205,6 +205,13 @@ pub fn create(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<RefCell<dy
             }
         }));
     }
+    let main_credits_menu = menu.clone();
+    on_click(ui, main_menu, "CREDITS_BUTTON", move |ui| {
+        main_credits_menu.set(MenuType::None);
+        let to_main = main_credits_menu.clone();
+        let args = WidgetArgs::default().with_action("onExit", Rc::new(move |_| to_main.set(MenuType::Main)));
+        ui.open_window("CREDITS_PANEL", args);
+    });
     on_click(ui, main_menu, "QUIT_BUTTON", |ui| ui.requests.push(AppRequest::Quit));
 
     let singleplayer = panel(ui, "SINGLEPLAYER_MENU", MenuType::Singleplayer);
