@@ -340,16 +340,37 @@ impl App {
         }
     }
 
-    /// Shows a black frame and starts the simulation. In a browser the game takes the size of the canvas.
+    /// Shows a black frame and starts the simulation. In a browser the game takes the size of the canvas, and it
+    /// starts with the first resize if the page has not laid out the canvas yet.
     fn gpu_ready(&mut self, mut gpu: Gpu) {
+        let window = gpu.window.clone();
         #[cfg(target_arch = "wasm32")]
         {
-            self.size = (gpu.surface.config.width, gpu.surface.config.height);
+            let size = window.inner_size();
+            let s = &mut gpu.surface;
+            if size.width > 1 && size.height > 1 && (size.width, size.height) != (s.config.width, s.config.height) {
+                s.config.width = size.width;
+                s.config.height = size.height;
+                s.surface.configure(&s.backend.device, &s.config);
+            }
         }
-        let window = gpu.window.clone();
         gpu.surface.present_black(|| window.pre_present_notify());
         self.gpu = Some(gpu);
+        #[cfg(target_arch = "wasm32")]
+        self.start_sim_at_canvas_size();
+        #[cfg(not(target_arch = "wasm32"))]
         self.start_sim();
+    }
+
+    /// Starts the simulation at the size of the canvas once it has one.
+    #[cfg(target_arch = "wasm32")]
+    fn start_sim_at_canvas_size(&mut self) {
+        let Some(gpu) = &self.gpu else { return };
+        let size = (gpu.surface.config.width, gpu.surface.config.height);
+        if self.sim.is_none() && size.0 > 1 && size.1 > 1 {
+            self.size = size;
+            self.start_sim();
+        }
     }
 
     /// Starts the simulation once the window exists.
@@ -583,6 +604,8 @@ impl App {
                     let size = (s.config.width, s.config.height);
                     self.send(ToSim::Resized(size));
                 }
+                #[cfg(target_arch = "wasm32")]
+                self.start_sim_at_canvas_size();
             }
             WindowEvent::Occluded(occluded) => {
                 self.suspended = occluded;
