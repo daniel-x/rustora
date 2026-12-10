@@ -9,9 +9,9 @@
 //! client is gone. Single player servers run inside the client.
 //! Each `--map-package` names the package path of a map that the server needs first, like the `--map` map, so the
 //! server finds it without scanning the map folders.
-//! With `--port 0` the system chooses a free port. The server prints `Listening on port <port>` once it accepts
+//! The port is 443 by default, which needs the right to bind it. With `--port 0` the system chooses a free port. The server prints `Listening on port <port>` once it accepts
 //! players.
-//! Usage: `rustora-server [--engine-dir <dir>] [--support-dir <dir>] [--mod ra] [--map <uid or file>] [--map-package <path>] [--port 1234]
+//! Usage: `rustora-server [--engine-dir <dir>] [--support-dir <dir>] [--mod ra] [--map <uid or file>] [--map-package <path>] [--port 443]
 //! [--name <text>] [--password <text>] [--seed <int>] [--dependent]
 //! [--enable-singleplayer] [--enable-sync-reports] [--disable-geoip] [--advertise-online] [--discover-nat-devices]
 //! [--require-authentication] [--profile-whitelist <id,id>] [--profile-blacklist <id,id>]
@@ -38,7 +38,7 @@ const LISTENING_ON_PORT: &str = "Listening on port ";
 fn usage(problem: &str) -> ! {
     eprintln!("{problem}");
     eprintln!(
-        "usage: rustora-server [--engine-dir <dir>] [--support-dir <dir>] [--mod ra] [--map <uid or file>] [--map-package <path>] [--port 1234] \
+        "usage: rustora-server [--engine-dir <dir>] [--support-dir <dir>] [--mod ra] [--map <uid or file>] [--map-package <path>] [--port 443] \
          [--name <text>] [--password <text>] [--seed <int>] [--dependent] \
          [--enable-singleplayer] [--enable-sync-reports] [--disable-geoip] [--advertise-online] [--discover-nat-devices] [--require-authentication] [--profile-whitelist <id,id>] \
          [--profile-blacklist <id,id>] [--player-profile-url <url>] [--server-advertise-url <url>] \
@@ -93,12 +93,19 @@ fn shut_down_on_signals(running: Arc<Mutex<Option<LocalConnector>>>, terminating
     }
 }
 
+/// rustora: the port of the HTTPS default, so web clients behind firewalls that allow only it reach the server. OpenRA
+/// servers use 1234.
+const DEFAULT_PORT: u16 = 443;
+
 fn main() {
     let mut engine = None;
     let mut support = None;
     let mut mod_id = "ra".to_string();
     let mut map_packages = Vec::new();
-    let mut settings = ServerSettings::default();
+    let mut settings = ServerSettings {
+        listen_port: DEFAULT_PORT,
+        ..ServerSettings::default()
+    };
     let mut certificate = None;
     let mut key = None;
     let mut args = std::env::args().skip(1);

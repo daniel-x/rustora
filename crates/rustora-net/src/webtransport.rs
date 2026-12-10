@@ -24,6 +24,8 @@ use crate::stream::{ByteStream, PipeEnd, pipe};
 /// by its hash, and get replaced after 12 days. Sessions that started before keep running.
 const CERTIFICATE_DAYS: u32 = 13;
 const CERTIFICATE_RENEWAL: Duration = Duration::from_secs(12 * 24 * 3600);
+/// How often a server checks whether the certificate files changed, which a certificate authority's client renews.
+const CERTIFICATE_FILE_CHECK: Duration = Duration::from_secs(600);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 /// How long a new session may take to open its stream.
@@ -327,6 +329,11 @@ async fn accept_session(incoming: wtransport::endpoint::IncomingSession, id: u64
     handler.session(id, Session { stream, datagrams, remote });
 }
 
+/// The modification times of `files`, `None` for a file that cannot be read.
+fn modified(files: &[PathBuf]) -> Vec<Option<std::time::SystemTime>> {
+    files.iter().map(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok()).collect()
+}
+
 /// `remote` with an IPv4-mapped IPv6 address as IPv4, the way the dual-stack UDP socket reports IPv4 peers.
 fn canonical(remote: SocketAddr) -> SocketAddr {
     SocketAddr::new(remote.ip().to_canonical(), remote.port())
@@ -355,6 +362,30 @@ impl ServerEndpoint {
                 tokio::spawn(accept_session(incoming, id, handler.clone()));
             }
         })];
+        if let Certificate::Files { certificate: chain, key } = &certificate {
+            let (reloading, files) = (endpoint.clone(), [chain.clone(), key.clone()]);
+            let certificate = certificate.clone();
+            tasks.push(runtime().spawn(async move {
+                let mut loaded = modified(&files);
+                loop {
+                    tokio::time::sleep(CERTIFICATE_FILE_CHECK).await;
+                    let current = modified(&files);
+                    if current == loaded {
+                        continue;
+                    }
+                    let reloaded = make_identity(&certificate)
+                        .await
+                        .and_then(|i| reloading.reload_config(server_config(port, &i)?, false).map_err(|e| e.to_string()));
+                    match reloaded {
+                        Ok(()) => {
+                            loaded = current;
+                            log::info!(target: "server", "Reloaded the WebTransport certificate");
+                        }
+                        Err(e) => log::warn!(target: "server", "Reloading the WebTransport certificate failed: {e}"),
+                    }
+                }
+            }));
+        }
         if matches!(certificate, Certificate::SelfSigned) {
             let (renewing, hash) = (endpoint.clone(), hash.clone());
             tasks.push(runtime().spawn(async move {

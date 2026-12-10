@@ -29,7 +29,8 @@ client). Integers are little endian unless this document says varint.
   `serverCertificateHashes: [{algorithm: "sha-256", value: <32 bytes>}]`. A server started with
   `--web-transport-certificate <pem> --web-transport-key <pem>` presents that certificate instead, which a
   certificate authority signed; then `WebTransportCertificateHash` is empty and clients check the certificate
-  against the host name.
+  against the host name. The server checks the files every 10 minutes and loads them again when they changed; running
+  sessions keep their connection.
 - The client opens one bidirectional stream within 10 s. The stream carries the OpenRA TCP protocol byte for byte:
   the server sends the handshake protocol version (int32, 7) and the client index (int32). After that each side
   sends frames:
