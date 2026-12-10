@@ -93,6 +93,17 @@ impl ByteStream for PageStream {
     }
 }
 
+/// The hosts of servers that a browser can join: rustora servers with WebTransport and a certificate that browsers
+/// trust. The master server does not tell which servers have them.
+pub const BROWSER_REACHABLE_HOSTS: &[&str] = &["91.99.233.204"];
+
+/// Whether a browser can join the server at `address` (`host:port`).
+pub fn browser_reachable(address: &str) -> bool {
+    address
+        .rsplit_once(':')
+        .is_some_and(|(host, _)| BROWSER_REACHABLE_HOSTS.contains(&host))
+}
+
 /// The path of the sessions for asset downloads. Sessions on any other path carry the game protocol.
 pub const ASSET_PATH: &str = "/assets";
 
