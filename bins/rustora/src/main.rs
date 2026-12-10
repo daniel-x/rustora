@@ -5,26 +5,13 @@
 //! On Windows it is a GUI program without a console window of its own.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-mod app;
-mod bench;
-mod client;
-mod frames;
-mod game_loop;
 mod headless;
-mod net;
-mod palettes;
-mod scene;
-mod script_host;
-mod single_player;
-mod snapshot;
-mod sprites;
-mod ui_sprites;
-mod window;
 #[cfg(windows)]
 mod windows_console;
 
 use std::path::{Path, PathBuf};
 
+use rustora_app::{app, client, scene, window};
 use rustora_launch::{LoadedGame, ReplayDriver, Step, load_game};
 use rustora_render::{Camera, Renderer};
 
@@ -49,7 +36,8 @@ the content download when the game files are missing.
 Arguments:
   <host>:<port>          joins the server at this address
   Section.Field=value    overrides a setting, for example Graphics.Mode=Windowed; Game.Mod=cnc starts
-                         Tiberian Dawn instead of Red Alert
+                         Tiberian Dawn instead of Red Alert; Launch.InlineSim=True runs the
+                         simulation inside the event loop of the window, as the browser build does
 
 Options:
   --engine-dir <dir>     the directory with mods/ra (OpenRA release-20250330 layout)

@@ -2869,11 +2869,30 @@ dependencies = [
 name = "rustora"
 version = "0.1.16"
 dependencies = [
+ "image-webp",
+ "mimalloc",
+ "rustora-app",
+ "rustora-client",
+ "rustora-core",
+ "rustora-engine",
+ "rustora-fs",
+ "rustora-game",
+ "rustora-launch",
+ "rustora-mods-common",
+ "rustora-net",
+ "rustora-render",
+ "rustora-ui",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rustora-app"
+version = "0.1.16"
+dependencies = [
  "arboard",
  "chrono",
  "image-webp",
  "log",
- "mimalloc",
  "rustora-audio",
  "rustora-client",
  "rustora-core",
@@ -2888,7 +2907,6 @@ dependencies = [
  "rustora-scripting",
  "rustora-server",
  "rustora-ui",
- "windows-sys 0.61.2",
  "winit",
 ]
 

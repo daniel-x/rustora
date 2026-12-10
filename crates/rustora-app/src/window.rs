@@ -3,13 +3,13 @@
 
 //! The client window on the main thread: the winit event loop, the window, the surface, the GPU, the hardware cursors
 //! of `Sdl2PlatformWindow` and the links. It forwards the window events to the simulation thread of
-//! [`crate::game_loop`] and presents the frames that come back.
+//! [`crate::game_loop`] and presents the frames that come back. Without threads, as in the browser, or with the
+//! `Launch.InlineSim=True` argument, the simulation runs its passes inside the event loop instead.
 
 use rustora_core::hash::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::thread::JoinHandle;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use rustora_client::settings::{Settings, WindowMode};
@@ -20,7 +20,7 @@ use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial, ControlFlow, EventL
 use winit::window::{CustomCursor, Fullscreen, Window, WindowId};
 
 use crate::frames::{FrameQueue, Presented, Skip, Surface};
-use crate::game_loop::{CursorChange, ShownCursor, Start, ToMain, ToSim, Wake};
+use crate::game_loop::{CursorChange, GameLoop, ShownCursor, Start, ToMain, ToSim, Wake};
 
 /// A requested redraw that has not come after this time means that the window system does not let the window draw,
 /// like Wayland for a hidden window, which sends no frame callbacks. The frames then only upload until it draws.
@@ -81,11 +81,22 @@ fn present_mode(vsync: bool) -> wgpu::PresentMode {
     }
 }
 
-/// The channels to the simulation thread and its handle.
+/// The simulation and the channel of its messages to the main thread.
 struct Sim {
-    tx: Sender<ToSim>,
     rx: Receiver<ToMain>,
-    thread: JoinHandle<()>,
+    runner: Runner,
+}
+
+/// Where the simulation runs.
+enum Runner {
+    /// On a thread of its own, which takes the messages of the main thread through a channel.
+    #[cfg(not(target_arch = "wasm32"))]
+    Thread {
+        tx: std::sync::mpsc::Sender<ToSim>,
+        thread: std::thread::JoinHandle<()>,
+    },
+    /// In passes inside the event loop of the main thread.
+    Inline(Box<GameLoop>),
 }
 
 struct App {
@@ -269,10 +280,9 @@ impl App {
         }
     }
 
-    /// Starts the simulation thread once the window exists.
+    /// Starts the simulation once the window exists.
     fn start_sim(&mut self) {
         let Some(gpu) = &self.gpu else { return };
-        let (tx, sim_rx) = channel();
         let (sim_tx, rx) = channel();
         let start = Start {
             engine: self.engine.clone(),
@@ -290,14 +300,53 @@ impl App {
             args: self.args.clone(),
             queue: self.queue.clone(),
         };
-        let thread = crate::game_loop::spawn(start, sim_rx, sim_tx, self.proxy.clone());
-        self.sim = Some(Sim { tx, rx, thread });
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.args.iter().any(|a| a.eq_ignore_ascii_case("Launch.InlineSim=True")) {
+            let (tx, sim_rx) = channel();
+            let thread = crate::game_loop::spawn(start, sim_rx, sim_tx, self.proxy.clone());
+            self.sim = Some(Sim {
+                rx,
+                runner: Runner::Thread { tx, thread },
+            });
+            return;
+        }
+        let game_loop = crate::game_loop::build(start, sim_tx, self.proxy.clone());
+        self.sim = Some(Sim {
+            rx,
+            runner: Runner::Inline(Box::new(game_loop)),
+        });
     }
 
-    fn send(&self, message: ToSim) {
-        if let Some(sim) = &self.sim {
-            let _ = sim.tx.send(message);
+    fn send(&mut self, message: ToSim) {
+        match self.sim.as_mut().map(|sim| &mut sim.runner) {
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(Runner::Thread { tx, .. }) => {
+                let _ = tx.send(message);
+            }
+            Some(Runner::Inline(game_loop)) => game_loop.handle(message),
+            None => {}
         }
+    }
+
+    /// Runs a pass of an inline simulation. Returns the time of its next pass, or `None` for a simulation thread.
+    fn step_inline(&mut self, el: &ActiveEventLoop) -> Option<Instant> {
+        let Some(Sim {
+            runner: Runner::Inline(game_loop),
+            ..
+        }) = self.sim.as_mut()
+        else {
+            return None;
+        };
+        if game_loop.quits() {
+            return None;
+        }
+        game_loop.pass();
+        if game_loop.quits() {
+            el.exit();
+        }
+        let wake = game_loop.next_wake();
+        self.receive(el);
+        Some(wake)
     }
 
     /// Reports a frame to the simulation thread, with the busy time of the main thread since the last report.
@@ -426,10 +475,16 @@ impl App {
     /// Tells the simulation thread to quit and waits for it. A panic of the simulation thread goes on here.
     fn shut_down(mut self) {
         let Some(sim) = self.sim.take() else { return };
-        let _ = sim.tx.send(ToSim::Quit);
-        drop(sim.rx);
-        if let Err(panic) = sim.thread.join() {
-            std::panic::resume_unwind(panic);
+        match sim.runner {
+            #[cfg(not(target_arch = "wasm32"))]
+            Runner::Thread { tx, thread } => {
+                let _ = tx.send(ToSim::Quit);
+                drop(sim.rx);
+                if let Err(panic) = thread.join() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+            Runner::Inline(_) => {}
         }
     }
 }
@@ -484,6 +539,7 @@ impl App {
     /// thread runs on; a stalled redraw is requested again every [`STALLED_REDRAW_INTERVAL`]. Links that waited too long
     /// for an activation token open.
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let sim_wake = self.step_inline(el);
         let now = Instant::now();
         self.open_overdue_links(now);
         let redraw_stalled = self.redraw_requested.is_some_and(|t| now.duration_since(t) > REDRAW_STALL);
@@ -505,7 +561,7 @@ impl App {
             None => None,
         };
         let link_wake = self.links_awaiting_token.iter().map(|(_, _, t)| *t + ACTIVATION_TOKEN_WAIT).min();
-        el.set_control_flow(match redraw_wake.into_iter().chain(link_wake).min() {
+        el.set_control_flow(match redraw_wake.into_iter().chain(link_wake).chain(sim_wake).min() {
             Some(t) => ControlFlow::WaitUntil(t),
             None => ControlFlow::Wait,
         });

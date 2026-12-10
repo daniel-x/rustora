@@ -1,0 +1,37 @@
+[package]
+name = "rustora-app"
+description = "rustora client application: the window, the game loop, the client with its scene, network and user interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustora-client = { path = "../rustora-client" }
+rustora-audio = { path = "../rustora-audio" }
+rustora-core = { path = "../rustora-core" }
+rustora-engine = { path = "../rustora-engine" }
+rustora-formats = { path = "../rustora-formats" }
+rustora-fs = { path = "../rustora-fs" }
+rustora-game = { path = "../rustora-game" }
+rustora-ui = { path = "../rustora-ui", default-features = false }
+rustora-launch = { path = "../rustora-launch", default-features = false }
+rustora-mods-common = { path = "../rustora-mods-common" }
+rustora-render = { path = "../rustora-render" }
+rustora-scripting = { path = "../rustora-scripting", default-features = false }
+rustora-net = { path = "../rustora-net" }
+rustora-server = { path = "../rustora-server" }
+log = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+winit = "0.30"
+image-webp = "0.2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+arboard = "3"
+
+[features]
+## The Lua map scripts (rustora-scripting); the browser build goes without.
+default = ["lua"]
+lua = ["rustora-scripting/lua", "rustora-launch/lua", "rustora-ui/lua"]
+
+[lints]
+workspace = true

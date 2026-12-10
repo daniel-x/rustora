@@ -21,6 +21,10 @@
 //!   ago. A tick without a frame puts the uploads that it recorded into the queue as a frame without draws. The queue
 //!   holds at most two frames. A frame that finds it full replaces the newer of the two, which keeps only its
 //!   uploads; a frame without draws adds its uploads to the newer one.
+//!
+//! Without threads, as in the browser, the main thread owns the [`GameLoop`] and runs its passes inside the event loop:
+//! it hands over the messages with [`GameLoop::handle`] instead of a channel, runs [`GameLoop::pass`] before it waits
+//! for events, and waits no longer than [`GameLoop::next_wake`].
 
 use rustora_core::hash::{HashMap, HashSet};
 use std::cell::RefCell;
@@ -156,20 +160,28 @@ pub struct Start {
 }
 
 /// Starts the simulation thread, which builds the client and runs [`GameLoop::run`].
+#[cfg(not(target_arch = "wasm32"))]
 pub fn spawn(start: Start, rx: Receiver<ToSim>, tx: Sender<ToMain>, proxy: EventLoopProxy<Wake>) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("simulation".to_string())
         .stack_size(STACK_SIZE)
         .spawn(move || {
             let link = MainLink { tx, proxy };
-            GameLoop::new(start, rx, link).run();
+            GameLoop::new(start, link).run(rx);
         })
         .expect("spawn the simulation thread")
 }
 
+/// Builds the client on the calling thread, for passes inside the event loop of the main thread.
+pub fn build(start: Start, tx: Sender<ToMain>, proxy: EventLoopProxy<Wake>) -> GameLoop {
+    GameLoop::new(start, MainLink { tx, proxy })
+}
+
 /// The system clipboard. It is empty and ignores writes where the system offers none.
+#[cfg(not(target_arch = "wasm32"))]
 struct SystemClipboard(RefCell<Option<arboard::Clipboard>>);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Clipboard for SystemClipboard {
     fn get(&self) -> String {
         self.0.borrow_mut().as_mut().and_then(|c| c.get_text().ok()).unwrap_or_default()
@@ -185,10 +197,9 @@ impl Clipboard for SystemClipboard {
 }
 
 /// The state of the simulation thread.
-struct GameLoop {
+pub struct GameLoop {
     client: Client,
     renderer: Renderer,
-    rx: Receiver<ToSim>,
     link: MainLink,
     window_size: (u32, u32),
     scale_factor: f64,
@@ -235,7 +246,7 @@ struct GameLoop {
 }
 
 impl GameLoop {
-    fn new(start: Start, rx: Receiver<ToSim>, link: MainLink) -> GameLoop {
+    fn new(start: Start, link: MainLink) -> GameLoop {
         let resolution = (start.size.0 as i32, start.size.1 as i32);
         let mut renderer = Renderer::new();
         let mut send = |renderer: &mut Renderer| {
@@ -251,7 +262,10 @@ impl GameLoop {
         };
         let mut startup = Startup::new(&mut renderer, start.window_size, &mut send);
         let mut client = Client::new(&start.engine, &start.support, resolution, &start.args, Some(&mut startup));
-        client.ui.clipboard = Rc::new(SystemClipboard(RefCell::new(arboard::Clipboard::new().ok())));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            client.ui.clipboard = Rc::new(SystemClipboard(RefCell::new(arboard::Clipboard::new().ok())));
+        }
         client.logic_tick();
         let now = Instant::now();
         let bench = client.bench_ticks().map(|t| crate::bench::Bench::new(t, client.bench_realtime()));
@@ -259,7 +273,6 @@ impl GameLoop {
         GameLoop {
             client,
             renderer,
-            rx,
             link,
             window_size: start.window_size,
             scale_factor: start.scale_factor,
@@ -295,35 +308,36 @@ impl GameLoop {
 
     /// Runs passes of `Game.Loop` and handles the messages of the main thread in between until the client or the
     /// window quits.
-    fn run(mut self) {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run(mut self, rx: Receiver<ToSim>) {
         while !self.quit {
             self.pass();
             if self.quit {
                 break;
             }
             let wait = Instant::now();
-            let received = self.rx.recv_timeout(self.next_wake().saturating_duration_since(wait));
+            let received = rx.recv_timeout(self.next_wake().saturating_duration_since(wait));
             self.idle += wait.elapsed();
             match received {
                 Ok(message) => self.handle(message),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
-            self.handle_waiting();
+            while let Ok(message) = rx.try_recv() {
+                self.handle(message);
+            }
         }
     }
 
-    /// Handles the messages of the main thread that arrived so far.
-    fn handle_waiting(&mut self) {
-        while let Ok(message) = self.rx.try_recv() {
-            self.handle(message);
-        }
+    /// True once the client or the window quits.
+    pub fn quits(&self) -> bool {
+        self.quit
     }
 
     /// The time of the next logic tick or frame. While the queue is full, a frame waits for the main thread to take
     /// one out, which sends a message, and so does a tick that waits for a frame. Without a time, the wait for a
     /// message lasts up to [`QUEUE_WAIT`].
-    fn next_wake(&self) -> Instant {
+    pub fn next_wake(&self) -> Instant {
         let now = Instant::now();
         if self.waiting.is_some() {
             return now + QUEUE_WAIT;
@@ -337,7 +351,7 @@ impl GameLoop {
         logic.into_iter().chain(render).min().unwrap_or(now + QUEUE_WAIT)
     }
 
-    fn handle(&mut self, message: ToSim) {
+    pub fn handle(&mut self, message: ToSim) {
         match message {
             ToSim::Window(event) => self.window_event(event),
             ToSim::Resized(size) => self.window_size = size,
@@ -626,7 +640,7 @@ impl GameLoop {
 
     /// One pass of `Game.Loop`: at most one logic tick and at most one frame, when they are due. A tick waits while
     /// a frame waits to get into the queue. While the window is hidden, the logic runs on without frames.
-    fn pass(&mut self) {
+    pub fn pass(&mut self) {
         self.flush_motion();
         self.open_links();
         self.enqueue_waiting();
