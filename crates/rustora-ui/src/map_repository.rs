@@ -6,6 +6,7 @@
 
 use rustora_core::hash::{HashMap, HashSet};
 use std::cell::RefCell;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use rustora_client::map_cache::{MapCache, MapStatus};
@@ -117,11 +118,12 @@ impl MapRepository {
         }
         let (sender, uid) = (self.sender.clone(), uid.to_string());
         let (progress_sender, progress_uid) = (sender.clone(), uid.clone());
-        let last = std::cell::Cell::new((-1i64, -1i32));
-        let progress: Progress = Box::new(move |received: u64, total: Option<u64>| {
+        let last = std::sync::Mutex::new((-1i64, -1i32));
+        let progress: Progress = Arc::new(move |received: u64, total: Option<u64>| {
             let bytes = total.unwrap_or(0) as i64;
             let percentage = total.filter(|&t| t > 0).map_or(0, |t| (received * 100 / t) as i32);
-            if last.replace((bytes, percentage)) != (bytes, percentage) {
+            let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+            if std::mem::replace(&mut *last, (bytes, percentage)) != (bytes, percentage) {
                 let _ = progress_sender.send(Event::Progress {
                     uid: progress_uid.clone(),
                     bytes,
@@ -202,13 +204,14 @@ fn game_server(net: &NetState) -> Option<AssetEndpoint> {
 }
 
 /// Reports the bytes read so far and the size of the file, if known.
-type Progress = Box<dyn Fn(u64, Option<u64>) + Send>;
+type Progress = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
 
 /// The body of an answer and, for a map download from the repository on the desktop, the file name of the map.
 type Fetched = Result<(Option<String>, Vec<u8>), String>;
 
-/// Requests `path` below the map repository: from the asset session of `server`, or else from the repository at
-/// `repository`. A request with `progress` is a map download.
+/// Requests `path` below the map repository: from the asset session of `server`, and from the repository at
+/// `repository` without a server or when the server fails, e.g. a server that serves no maps. A request with
+/// `progress` is a map download.
 #[cfg(not(target_arch = "wasm32"))]
 fn request(
     server: Option<AssetEndpoint>,
@@ -219,28 +222,30 @@ fn request(
 ) {
     let url = format!("{repository}{path}");
     rustora_core::task::spawn("map repository", move || {
-        let result = match (&server, progress) {
-            (Some(server), _) => {
-                let request = format!("{}{path}", assets::MAP_REPOSITORY);
-                let certificate_hash = server.certificate_hash.as_deref();
-                rustora_net::webtransport::request_asset(&server.host, server.port, certificate_hash, &request, SERVER_TIMEOUT)
-                    .and_then(|response| assets::parse_response(&response))
-                    .map(|data| (None, data))
-                    .map_err(|e| format!("{}: {e}", server.address()))
-            }
-            (None, Some(progress)) => match web::download_file(&url, &|received, total| progress(received, total)) {
+        let from_server = server.map(|server| {
+            let request = format!("{}{path}", assets::MAP_REPOSITORY);
+            let certificate_hash = server.certificate_hash.as_deref();
+            rustora_net::webtransport::request_asset(&server.host, server.port, certificate_hash, &request, SERVER_TIMEOUT)
+                .and_then(|response| assets::parse_response(&response))
+                .map(|data| (None, data))
+                .inspect_err(|e| log::info!("The game server {} has no answer to {request}: {e}", server.address()))
+        });
+        let result = match (from_server, progress) {
+            (Some(Ok(answer)), _) => Ok(answer),
+            (_, Some(progress)) => match web::download_file(&url, &|received, total| progress(received, total)) {
                 Ok((Some(filename), data)) => Ok((Some(filename), data)),
                 Ok((None, _)) => Err(format!("{url}: map not found")),
                 Err(e) => Err(format!("{url}: {e:?}")),
             },
-            (None, None) => web::get(&url).map(|text| (None, text.into_bytes())),
+            (_, None) => web::get(&url).map(|text| (None, text.into_bytes())),
         };
         done(result);
     });
 }
 
-/// Requests `path` below the map repository: from the asset session of `server`, or else from the repository at
-/// `repository`. A browser cannot read the file name of a download from another site.
+/// Requests `path` below the map repository: from the asset session of `server`, and from the repository at
+/// `repository` without a server or when the server fails, e.g. a server that serves no maps. A browser cannot read
+/// the file name of a download from another site.
 #[cfg(target_arch = "wasm32")]
 fn request(
     server: Option<AssetEndpoint>,
@@ -249,23 +254,28 @@ fn request(
     progress: Option<Progress>,
     done: impl FnOnce(Fetched) + Send + 'static,
 ) {
-    let progress: assets::Progress = match progress {
-        Some(progress) => progress,
-        None => Box::new(|_, _| {}),
+    let progress: Progress = progress.unwrap_or_else(|| Arc::new(|_, _| {}));
+    let boxed = |progress: &Progress| -> assets::Progress {
+        let progress = progress.clone();
+        Box::new(move |received, total| progress(received, total))
     };
     let done = move |result: Result<Vec<u8>, String>| done(result.map(|data| (None, data)));
+    let url = format!("{repository}{path}");
     match server {
         Some(server) => {
-            let address = server.address();
             let request = format!("{}{path}", assets::MAP_REPOSITORY);
-            assets::fetch_from(
-                address.clone(),
-                request,
-                progress,
-                Box::new(move |r| done(r.map_err(|e| format!("{address}: {e}")))),
-            );
+            let address = server.address();
+            let fallback = boxed(&progress);
+            let on_answer = move |result: Result<Vec<u8>, String>| match result {
+                Ok(data) => done(Ok(data)),
+                Err(e) => {
+                    log::info!("The game server {address} has no answer to {path}: {e}");
+                    fetch_from_repository(url, fallback, done);
+                }
+            };
+            assets::fetch_from(server.address(), request, boxed(&progress), Box::new(on_answer));
         }
-        None => fetch_from_repository(format!("{repository}{path}"), progress, done),
+        None => fetch_from_repository(url, boxed(&progress), done),
     }
 }
 
