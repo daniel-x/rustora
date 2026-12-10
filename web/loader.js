@@ -9,7 +9,7 @@ const SUPPORT = "/support/";
 let wasm = null;
 // The servers with an asset proxy (`host:port`) that download the game content for the page, tried in order. The
 // `assets` parameters of the page address go first.
-const ASSET_SERVERS = [];
+const ASSET_SERVERS = ["91.99.233.204:443"];
 const ASSET_STATUS = ["ok", "denied", "busy", "the upstream server failed"];
 const status = document.getElementById("status");
 
