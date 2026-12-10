@@ -3,12 +3,13 @@
 
 //! rustora: the asset proxy of a server, which OpenRA does not have (`docs/webtransport-protocol.md`). Web clients
 //! cannot download the game content from its mirrors, because the mirrors do not allow other sites. A server with
-//! `--asset-proxy` downloads the files of a fixed whitelist for them and passes the bytes on without storing them.
+//! `--asset-proxy` downloads the files of a fixed whitelist for them and passes the bytes on. Each file stays in memory
+//! from its first download on, never on disk; clients that ask during that download follow it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use rustora_net::assets;
@@ -36,6 +37,8 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 pub struct Source {
     pub url: String,
     pub size: Option<u64>,
+    /// The file that the URL serves; the mirrors of a file share its copy in memory.
+    pub file: usize,
 }
 
 /// The proxy with its whitelist and the downloads that run.
@@ -43,6 +46,9 @@ pub struct AssetProxy {
     sources: Vec<Source>,
     agent: ureq::Agent,
     running: Mutex<HashSet<IpAddr>>,
+    /// The files downloaded or being downloaded, by [`Source::file`]. They stay in memory for the life of the process
+    /// and never go to disk.
+    cache: Mutex<HashMap<usize, Arc<Entry>>>,
 }
 
 /// A running download, which ends when it gets dropped.
@@ -72,6 +78,7 @@ impl AssetProxy {
             sources,
             agent,
             running: Mutex::new(HashSet::new()),
+            cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -79,9 +86,17 @@ impl AssetProxy {
     pub fn shared() -> &'static AssetProxy {
         static PROXY: OnceLock<AssetProxy> = OnceLock::new();
         PROXY.get_or_init(|| {
-            let files = assets::FILES.iter().flat_map(|f| f.urls.iter().map(|url| (*url, Some(f.size))));
-            let redirects = assets::REDIRECT_TARGETS.iter().map(|url| (*url, None));
-            let sources = files.chain(redirects).map(|(url, size)| Source { url: url.into(), size }).collect();
+            let files = assets::FILES.iter().enumerate();
+            let files = files.flat_map(|(i, f)| f.urls.iter().map(move |url| (*url, Some(f.size), i)));
+            let redirects = assets::REDIRECT_TARGETS.iter().map(|url| (*url, None, usize::MAX));
+            let sources = files.chain(redirects);
+            let sources = sources
+                .map(|(url, size, file)| Source {
+                    url: url.into(),
+                    size,
+                    file,
+                })
+                .collect();
             AssetProxy::new(sources)
         })
     }
@@ -113,39 +128,74 @@ impl AssetProxy {
     }
 
     fn transfer(&self, ip: IpAddr, url: &str, response: &mut impl Write) -> (String, u64) {
-        let Some(size) = self.source(url).and_then(|s| s.size).filter(|&s| s <= MAX_SIZE) else {
+        let Some(source) = self.source(url).filter(|s| s.size.is_some_and(|size| size <= MAX_SIZE)) else {
             let _ = write_status(response, STATUS_DENIED, 0);
             return ("denied".into(), 0);
         };
+        let (size, file) = (source.size.unwrap_or_default(), source.file);
         let Some(_slot) = self.reserve(ip) else {
             let _ = write_status(response, STATUS_BUSY, 0);
             return ("busy".into(), 0);
+        };
+        let (entry, fresh) = {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            match cache.get(&file) {
+                Some(entry) => (entry.clone(), false),
+                None => {
+                    let entry = Arc::new(Entry::new(size));
+                    cache.insert(file, entry.clone());
+                    (entry, true)
+                }
+            }
+        };
+        if fresh {
+            self.download(url, size, file, &entry, response)
+        } else {
+            entry.follow(size, response)
+        }
+    }
+
+    /// Downloads `url` into `entry`, which other clients follow, and sends it to `response` on the way. The download
+    /// goes on when this client leaves, for the others and the later ones. A failed download leaves the memory.
+    fn download(&self, url: &str, size: u64, file: usize, entry: &Entry, response: &mut impl Write) -> (String, u64) {
+        let fail = |reason: String, sent: u64| {
+            entry.finish(Phase::Failed);
+            self.cache.lock().unwrap_or_else(|e| e.into_inner()).remove(&file);
+            (reason, sent)
         };
         let mut body = match self.open(url, size) {
             Ok(body) => body,
             Err(e) => {
                 let _ = write_status(response, STATUS_UPSTREAM_FAILED, 0);
-                return (format!("upstream failed: {e}"), 0);
+                return fail(format!("upstream failed: {e}"), 0);
             }
         };
-        if let Err(e) = write_status(response, STATUS_OK, size) {
-            return (format!("client gone: {e}"), 0);
-        }
+        entry.finish(Phase::Running);
+        let mut client = write_status(response, STATUS_OK, size).err();
         let mut buffer = vec![0u8; BUFFER];
         let mut sent = 0u64;
-        while sent < size {
-            let wanted = buffer.len().min((size - sent) as usize);
+        let mut read_total = 0u64;
+        while read_total < size {
+            let wanted = buffer.len().min((size - read_total) as usize);
             let read = match body.read(&mut buffer[..wanted]) {
-                Ok(0) => return (format!("upstream ended early at {sent} of {size}"), sent),
+                Ok(0) => return fail(format!("upstream ended early at {read_total} of {size}"), sent),
                 Ok(n) => n,
-                Err(e) => return (format!("upstream failed: {e}"), sent),
+                Err(e) => return fail(format!("upstream failed: {e}"), sent),
             };
-            if let Err(e) = response.write_all(&buffer[..read]) {
-                return (format!("client gone: {e}"), sent);
+            entry.append(&buffer[..read]);
+            read_total += read as u64;
+            if client.is_none() {
+                match response.write_all(&buffer[..read]) {
+                    Ok(()) => sent += read as u64,
+                    Err(e) => client = Some(e),
+                }
             }
-            sent += read as u64;
         }
-        ("ok".into(), sent)
+        entry.finish(Phase::Done);
+        match client {
+            None => ("ok".into(), sent),
+            Some(e) => (format!("client gone: {e}; the download went on into memory"), sent),
+        }
     }
 
     /// The body of `url` with status 200, after at most [`MAX_REDIRECTS`] redirects to URLs of the whitelist.
@@ -179,6 +229,87 @@ impl AssetProxy {
     }
 }
 
+/// How far the download of a file in memory is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// The upstream server has not answered yet.
+    Opening,
+    Running,
+    Done,
+    Failed,
+}
+
+/// A file in memory, which its first download fills while other clients follow it.
+struct Entry {
+    state: Mutex<(Phase, Vec<u8>)>,
+    changed: Condvar,
+}
+
+impl Entry {
+    fn new(size: u64) -> Entry {
+        Entry {
+            state: Mutex::new((Phase::Opening, Vec::with_capacity(size as usize))),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Phase, Vec<u8>)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn append(&self, data: &[u8]) {
+        self.lock().1.extend_from_slice(data);
+        self.changed.notify_all();
+    }
+
+    fn finish(&self, phase: Phase) {
+        self.lock().0 = phase;
+        self.changed.notify_all();
+    }
+
+    /// Waits up to [`RESPONSE_TIMEOUT`] until the phase is past `Opening` and the data is longer than `have`; returns
+    /// the phase and the new data.
+    fn next(&self, have: usize) -> (Phase, Vec<u8>) {
+        let state = self.lock();
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, RESPONSE_TIMEOUT, |(phase, data)| {
+                *phase == Phase::Opening || (*phase == Phase::Running && data.len() <= have)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        let end = state.1.len().min(have + BUFFER);
+        (state.0, state.1[have.min(end)..end].to_vec())
+    }
+
+    /// Sends the file to `response` as the download that fills it goes on, or at once if it is complete.
+    fn follow(&self, size: u64, response: &mut impl Write) -> (String, u64) {
+        let mut sent = 0u64;
+        let mut started = false;
+        loop {
+            let (phase, data) = self.next(sent as usize);
+            if phase == Phase::Opening || phase == Phase::Failed || (data.is_empty() && phase != Phase::Done) {
+                if !started {
+                    let _ = write_status(response, STATUS_UPSTREAM_FAILED, 0);
+                }
+                return (format!("the download this client followed failed at {sent} of {size}"), sent);
+            }
+            if !started {
+                if let Err(e) = write_status(response, STATUS_OK, size) {
+                    return (format!("client gone: {e}"), 0);
+                }
+                started = true;
+            }
+            if data.is_empty() {
+                return ("ok from memory".into(), sent);
+            }
+            if let Err(e) = response.write_all(&data) {
+                return (format!("client gone: {e}"), sent);
+            }
+            sent += data.len() as u64;
+        }
+    }
+}
+
 fn write_status(response: &mut impl Write, status: u8, size: u64) -> std::io::Result<()> {
     let mut head = [0u8; 9];
     head[0] = status;
@@ -192,7 +323,7 @@ mod tests {
     use rustora_net::webtransport;
     use std::io::BufRead;
     use std::net::TcpListener;
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A local HTTP server that answers each request by its path: `/file` with `size` bytes of 7, `/redirect` and
     /// `/away` with redirects, everything else with 404.
@@ -227,9 +358,11 @@ mod tests {
     fn proxy(base: &str, entries: &[(&str, Option<u64>)]) -> AssetProxy {
         let sources = entries
             .iter()
-            .map(|&(path, size)| Source {
+            .enumerate()
+            .map(|(file, &(path, size))| Source {
                 url: format!("{base}{path}"),
                 size,
+                file,
             })
             .collect();
         AssetProxy::new(sources)
@@ -247,6 +380,62 @@ mod tests {
         let proxy = AssetProxy::shared();
         assert!(proxy.sources.iter().all(|s| s.url.starts_with("https://") && !s.url.contains('?')));
         assert!(proxy.sources.iter().filter_map(|s| s.size).all(|s| s <= MAX_SIZE));
+    }
+
+    #[test]
+    fn a_complete_download_is_answered_from_memory_afterwards() {
+        let base = upstream(100_000);
+        let mut proxy = proxy(&base, &[("/file", Some(100_000))]);
+        let first = request(&proxy, &format!("{base}/file"));
+        proxy.sources[0].url = format!("{base}/gone");
+        let second = request(&proxy, &format!("{base}/gone"));
+        assert_eq!(first, second);
+        assert_eq!((second.0, second.2.len()), (STATUS_OK, 100_000));
+    }
+
+    /// A local HTTP server that sends `size` bytes of 9 slowly, in 10 parts, and counts its requests.
+    fn slow_upstream(size: usize, requests: Arc<AtomicUsize>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                requests.fetch_add(1, Ordering::Relaxed);
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                while reader.read_line(&mut String::new()).unwrap() > 2 {}
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(head.as_bytes());
+                for _ in 0..10 {
+                    std::thread::sleep(Duration::from_millis(50));
+                    let _ = stream.write_all(&vec![9u8; size / 10]);
+                }
+            }
+        });
+        base
+    }
+
+    #[test]
+    fn a_client_follows_a_running_download_of_another() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let base = slow_upstream(100_000, requests.clone());
+        let proxy: &'static AssetProxy = Box::leak(Box::new(proxy(&base, &[("/slow", Some(100_000))])));
+        let url = format!("{base}/slow");
+        let first = {
+            let url = url.clone();
+            std::thread::spawn(move || {
+                let mut response = Vec::new();
+                proxy.serve(IpAddr::from([10, 0, 0, 1]), &url, &mut response);
+                response
+            })
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        let mut second = Vec::new();
+        proxy.serve(IpAddr::from([10, 0, 0, 2]), &url, &mut second);
+        let first = first.join().unwrap();
+        assert_eq!(first, second);
+        assert_eq!((second[0], second.len()), (STATUS_OK, 9 + 100_000));
+        assert!(second[9..].iter().all(|&b| b == 9));
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
     }
 
     #[test]

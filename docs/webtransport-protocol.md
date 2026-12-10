@@ -43,8 +43,9 @@ client). Integers are little endian unless this document says varint.
 ## Asset downloads
 
 A server started with `--asset-proxy` lets web clients download the game content, which they cannot fetch from the
-mirrors themselves, because the mirrors do not allow other origins. The server passes the bytes through and stores
-nothing. The code is `crates/rustora-server/src/asset_proxy.rs`, the whitelist `crates/rustora-net/src/assets.rs`.
+mirrors themselves, because the mirrors do not allow other origins. The server passes the bytes through and keeps
+each file in memory, never on disk: clients that ask for a file during its first download follow that download, and
+later clients get the file from memory. A failed download leaves the memory. The code is `crates/rustora-server/src/asset_proxy.rs`, the whitelist `crates/rustora-net/src/assets.rs`.
 
 - URL: `https://<host>:<port>/assets`, same port and certificate as the game sessions. Without `--asset-proxy` the
   server answers it with HTTP status 404.
