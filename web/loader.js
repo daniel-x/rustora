@@ -217,6 +217,21 @@ const transport = {
   },
 };
 
+// The HTTP requests of the client: the server list, maps and player profiles. Resolves to the body of a response
+// with status 200; rejects with a text.
+async function rustoraFetch(url) {
+  let response;
+  try {
+    response = await fetch(url);
+  } catch (e) {
+    throw String(e);
+  }
+  if (response.status !== 200) {
+    throw "status " + response.status;
+  }
+  return new Uint8Array(await response.arrayBuffer());
+}
+
 async function main() {
   await init();
   const root = await opfsRoot();
@@ -231,6 +246,7 @@ async function main() {
     await loadDirectory(root, SUPPORT);
   }
   globalThis.rustoraPersist = persister(root);
+  globalThis.rustoraFetch = rustoraFetch;
   globalThis.rustoraFetchAsset = fetchAsset;
   globalThis.rustoraTransport = transport;
   status.remove();

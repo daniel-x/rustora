@@ -3,7 +3,7 @@
 
 //! rustora in the browser. The page loads the files of the engine and support directories with [`add_file`] and
 //! [`add_archive`], defines `rustoraPersist(path, data)` to keep the changed files in the browser storage,
-//! `rustoraFetchAsset` for the content downloads and `rustoraTransport` for the game sessions, and then calls [`run`].
+//! `rustoraFetch` for HTTP requests, `rustoraFetchAsset` for the content downloads and `rustoraTransport` for the game sessions, and then calls [`run`].
 #![cfg(target_arch = "wasm32")]
 
 use std::path::Path;
@@ -26,6 +26,10 @@ extern "C" {
     /// on the way and resolves to the bytes of the file.
     #[wasm_bindgen(js_name = rustoraFetchAsset)]
     fn fetch_asset(url: &str, progress: &Closure<dyn Fn(f64, f64)>) -> js_sys::Promise;
+
+    /// Requests `url` and resolves to the body of a response with status 200.
+    #[wasm_bindgen(js_name = rustoraFetch)]
+    fn page_fetch(url: &str) -> js_sys::Promise;
 
     /// Opens a WebTransport session with a bidirectional stream and returns its id. `on_event(kind, data)` gets the
     /// bytes of the stream (kind 0), the datagrams (1) and the reason of the end (2).
@@ -71,6 +75,18 @@ impl rustora_net::webtransport::Page for PageTransport {
     fn close(&self, session: u32) {
         transport_close(session);
     }
+}
+
+/// Carries out the HTTP requests of the client with `rustoraFetch` of the page.
+fn fetch_with_page(url: String, done: rustora_net::web::Fetched) {
+    let promise = page_fetch(&url);
+    wasm_bindgen_futures::spawn_local(async move {
+        let result = wasm_bindgen_futures::JsFuture::from(promise).await;
+        done(match result {
+            Ok(bytes) => Ok(js_sys::Uint8Array::new(&bytes).to_vec()),
+            Err(e) => Err(format!("{url}: {}", e.as_string().unwrap_or_else(|| format!("{e:?}")))),
+        });
+    });
 }
 
 /// Carries out the downloads of the content installer with `rustoraFetchAsset` of the page.
@@ -155,6 +171,7 @@ pub fn run(args: Vec<String>) {
         persist(&path.to_string_lossy(), data);
     }));
     rustora_net::assets::set_fetcher(std::rc::Rc::new(fetch_through_page));
+    rustora_net::web::set_fetcher(std::rc::Rc::new(fetch_with_page));
     rustora_net::webtransport::set_page(std::rc::Rc::new(PageTransport));
     rustora_app::window::run(Path::new(ENGINE_DIR), SUPPORT_DIR, None, &args);
 }

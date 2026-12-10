@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 web-time = "1"
 rustora-core = { path = "../rustora-core" }
+serde_json = "1"
 rustora-derive = { path = "../rustora-derive" }
 indexmap = "2"
 thiserror = "2"

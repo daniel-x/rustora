@@ -174,6 +174,85 @@ pub fn parse_game_list(text: &str) -> Result<Vec<GameServer>, String> {
         .collect())
 }
 
+/// The keys of the JSON server list (`type=json`) with their names in the MiniYaml list.
+const JSON_KEYS: &[(&str, &str)] = &[
+    ("id", "Id"),
+    ("name", "Name"),
+    ("address", "Address"),
+    ("state", "State"),
+    ("ttl", "TTL"),
+    ("mod", "Mod"),
+    ("version", "Version"),
+    ("modtitle", "ModTitle"),
+    ("modwebsite", "ModWebsite"),
+    ("modicon32", "ModIcon32"),
+    ("map", "Map"),
+    ("players", "Players"),
+    ("maxplayers", "MaxPlayers"),
+    ("bots", "Bots"),
+    ("spectators", "Spectators"),
+    ("protected", "Protected"),
+    ("authentication", "Authentication"),
+    ("location", "Location"),
+    ("clients", "Clients"),
+    ("disabled_spawn_points", "DisabledSpawnPoints"),
+    ("playtime", "PlayTime"),
+    ("started", "Started"),
+    ("fingerprint", "Fingerprint"),
+    ("color", "Color"),
+    ("faction", "Faction"),
+    ("team", "Team"),
+    ("spawnpoint", "SpawnPoint"),
+    ("isadmin", "IsAdmin"),
+    ("isspectator", "IsSpectator"),
+    ("isbot", "IsBot"),
+];
+
+/// A value of the JSON server list in the form of the MiniYaml list: objects become nodes, a list of objects
+/// becomes `Client@<index>` nodes, and a list of values a comma separated value.
+fn json_to_yaml(value: &serde_json::Value) -> MiniYaml {
+    use serde_json::Value;
+    let text = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => fmt_bool(*b),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    match value {
+        Value::Object(map) => {
+            let key = |k: &str| {
+                JSON_KEYS
+                    .iter()
+                    .find(|(json, _)| *json == k)
+                    .map_or(k, |(_, yaml)| yaml)
+                    .to_string()
+            };
+            MiniYaml::new(None, map.iter().map(|(k, v)| MiniYamlNode::new(key(k), json_to_yaml(v))).collect())
+        }
+        Value::Array(items) if items.iter().all(Value::is_object) => {
+            let nodes = items.iter().enumerate();
+            MiniYaml::new(
+                None,
+                nodes
+                    .map(|(i, v)| MiniYamlNode::new(format!("Client@{i}"), json_to_yaml(v)))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => MiniYaml::new(Some(items.iter().map(text).collect::<Vec<_>>().join(", ")), Vec::new()),
+        other => MiniYaml::new(Some(text(other)), Vec::new()),
+    }
+}
+
+/// Parses the JSON answer of the master server (`type=json`), the form that browsers may read from other sites.
+pub fn parse_game_list_json(text: &str) -> Result<Vec<GameServer>, String> {
+    let games: Vec<serde_json::Value> = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    Ok(games
+        .iter()
+        .filter_map(|g| GameServer::from_yaml(&json_to_yaml(g)).ok())
+        .filter(|g| g.address.is_some())
+        .collect())
+}
+
 /// `ServerListLogic`: a game from a LAN beacon's data with the address of the host it answered from.
 pub fn parse_lan_game(data: &str, host: std::net::IpAddr) -> Option<GameServer> {
     let nodes = MiniYaml::from_str(data, "LAN beacon", true).ok()?;
@@ -193,6 +272,18 @@ pub fn server_list_url(base: &str, engine_version: &str, mod_id: &str, mod_versi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_json_list_reads_like_the_yaml_list() {
+        let yaml = "Game@0:\n\tId: 7\n\tName: A\n\tAddress: 1.2.3.4:1234\n\tMod: ra\n\tVersion: v\n\tMaxPlayers: 4\n\tProtected: true\n\tDisabledSpawnPoints: 1, 3\n\tClients:\n\t\tClient@0:\n\t\t\tName: P\n\t\t\tColor: F2E0A9\n\t\t\tTeam: 2\n\t\t\tIsBot: false\n";
+        let json = r#"[{"id": 7, "name": "A", "address": "1.2.3.4:1234", "mod": "ra", "version": "v", "maxplayers": 4,
+            "protected": true, "disabled_spawn_points": [1, 3],
+            "clients": [{"name": "P", "color": "F2E0A9", "team": 2, "isbot": false}]}]"#;
+        let (from_yaml, from_json) = (parse_game_list(yaml).unwrap(), parse_game_list_json(json).unwrap());
+        assert_eq!(format!("{from_yaml:?}"), format!("{from_json:?}"));
+        assert_eq!(from_json[0].clients.len(), 1);
+        assert_eq!(from_json[0].disabled_spawn_points, [1, 3]);
+    }
 
     fn game() -> GameServer {
         GameServer {

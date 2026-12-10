@@ -13,7 +13,7 @@ use rustora_client::map_cache::MapStatus;
 use rustora_client::settings::MpGameFilters;
 use rustora_core::fieldloader::Color;
 use rustora_net::beacon::{BeaconLocation, Probe};
-use rustora_net::game_server::{GameServer, parse_game_list, parse_lan_game, server_list_url};
+use rustora_net::game_server::{GameServer, parse_lan_game, server_list_url};
 
 use crate::fluent::MessageArg;
 use crate::loader::cell;
@@ -170,9 +170,11 @@ impl ServerList {
         self.status.set(SearchStatus::Fetching);
         let version = services(ui).mod_version.clone();
         let url = server_list_url(rustora_net::web::SERVER_LIST_URL, &version, &services(ui).mod_id, &version);
+        #[cfg(target_arch = "wasm32")]
+        let url = format!("{url}&type=json");
         let (send, receive) = channel();
-        rustora_core::task::spawn("server list", move || {
-            let _ = send.send(rustora_net::web::get(&url));
+        rustora_net::web::fetch(url, move |body| {
+            let _ = send.send(body.map(|b| String::from_utf8_lossy(&b).into_owned()));
         });
         *self.query.borrow_mut() = Some(receive);
         services(ui).general_chat.borrow().refresh_games();
@@ -192,7 +194,11 @@ impl ServerList {
 
     /// The part of the query task in `RefreshServerList` that runs on the answer.
     fn finish_query(self: &Rc<Self>, ui: &mut Ui, answer: Result<String, String>) {
-        let games = match answer.and_then(|text| parse_game_list(&text)) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let parse = rustora_net::game_server::parse_game_list;
+        #[cfg(target_arch = "wasm32")]
+        let parse = rustora_net::game_server::parse_game_list_json;
+        let games = match answer.and_then(|text| parse(&text)) {
             Ok(games) => Some(games),
             Err(e) => {
                 log::debug!("Failed to query server list: {e}");

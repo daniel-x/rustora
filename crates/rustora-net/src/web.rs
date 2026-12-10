@@ -183,6 +183,47 @@ mod unavailable {
 #[cfg(target_arch = "wasm32")]
 pub use unavailable::*;
 
+/// Takes the body of a response with status 200, or the reason of the failure.
+pub type Fetched = Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>;
+
+/// Requests `url` in the background and passes the body of a response with status 200 to `done`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fetch(url: String, done: impl FnOnce(Result<Vec<u8>, String>) + Send + 'static) {
+    rustora_core::task::spawn("web request", move || done(get_bytes(&url)));
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use page_fetch::*;
+
+/// The requests of a browser build, which the page carries out with `fetch`.
+#[cfg(target_arch = "wasm32")]
+mod page_fetch {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::Fetched;
+
+    /// Requests a URL and calls back with the body.
+    pub type Fetcher = Rc<dyn Fn(String, Fetched)>;
+
+    thread_local! {
+        static FETCHER: RefCell<Option<Fetcher>> = const { RefCell::new(None) };
+    }
+
+    /// Sets how the page requests URLs.
+    pub fn set_fetcher(fetcher: Fetcher) {
+        FETCHER.with_borrow_mut(|f| *f = Some(fetcher));
+    }
+
+    /// Requests `url` through the page and passes the body of a response with status 200 to `done`.
+    pub fn fetch(url: String, done: impl FnOnce(Result<Vec<u8>, String>) + Send + 'static) {
+        match FETCHER.with_borrow(Clone::clone) {
+            Some(fetcher) => fetcher(url, Box::new(done)),
+            None => done(Err(format!("{url}: the page offers no requests"))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::content_disposition_filename;

@@ -173,8 +173,8 @@ impl LocalPlayerProfile {
         };
         let shared = self.inner.clone();
         let file_path = self.file_path.clone();
-        rustora_core::task::spawn("player profile", move || {
-            let (state, profile) = link_result(rustora_net::web::get_bytes(&url), &url);
+        rustora_net::web::fetch(url.clone(), move |body| {
+            let (state, profile) = link_result(body, &url);
             let mut inner = lock(&shared);
             if inner.generation != generation {
                 return;
