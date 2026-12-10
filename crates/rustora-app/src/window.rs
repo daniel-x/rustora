@@ -110,6 +110,11 @@ struct App {
     /// The benchmark runs without vertical sync.
     no_vsync: bool,
     gpu: Option<Gpu>,
+    /// The window and its graphics connection were requested.
+    gpu_requested: bool,
+    /// The graphics connection that a browser hands out asynchronously.
+    #[cfg(target_arch = "wasm32")]
+    arriving_gpu: std::rc::Rc<std::cell::RefCell<Option<Gpu>>>,
     sim: Option<Sim>,
     /// The frames that wait for the next redraw.
     queue: FrameQueue,
@@ -128,12 +133,15 @@ struct App {
 
 /// Opens the client window. Without an explicit `size`, the window follows the `Graphics.Mode` setting like
 /// OpenRA: fullscreen modes cover the monitor, windowed mode uses `Graphics.WindowedSize`. Runs until the window
-/// closes or the client quits.
+/// closes or the client quits; in a browser it returns at once and the page runs the event loop.
 pub fn run(engine: &Path, support: &str, size: Option<(u32, u32)>, args: &[String]) {
-    rustora_core::log_channels::init(Path::new(support), rustora_core::log_channels::CLIENT_CHANNELS);
-    rustora_core::log_channels::install_panic_hook(Path::new(support));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        rustora_core::log_channels::init(Path::new(support), rustora_core::log_channels::CLIENT_CHANNELS);
+        rustora_core::log_channels::install_panic_hook(Path::new(support));
+    }
     let event_loop = EventLoop::<Wake>::with_user_event().build().expect("event loop");
-    let mut launcher = Launcher {
+    let launcher = Launcher {
         engine: engine.to_path_buf(),
         support: support.to_string(),
         size,
@@ -141,9 +149,15 @@ pub fn run(engine: &Path, support: &str, size: Option<(u32, u32)>, args: &[Strin
         proxy: event_loop.create_proxy(),
         app: None,
     };
-    event_loop.run_app(&mut launcher).expect("run event loop");
-    if let Some(app) = launcher.app.take() {
-        app.shut_down();
+    #[cfg(target_arch = "wasm32")]
+    winit::platform::web::EventLoopExtWebSys::spawn_app(event_loop, launcher);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut launcher = launcher;
+        event_loop.run_app(&mut launcher).expect("run event loop");
+        if let Some(app) = launcher.app.take() {
+            app.shut_down();
+        }
     }
     log::logger().flush();
 }
@@ -212,6 +226,9 @@ impl ApplicationHandler<Wake> for Launcher {
                 no_vsync: self.args.iter().any(|a| a.starts_with("Launch.BenchTicks="))
                     && !self.args.iter().any(|a| a.eq_ignore_ascii_case("Launch.BenchRealtime=True")),
                 gpu: None,
+                gpu_requested: false,
+                #[cfg(target_arch = "wasm32")]
+                arriving_gpu: Default::default(),
                 sim: None,
                 queue: FrameQueue::default(),
                 suspended: false,
@@ -238,47 +255,92 @@ impl ApplicationHandler<Wake> for Launcher {
     }
 }
 
-impl App {
-    fn create_gpu(&self, el: &ActiveEventLoop) -> Gpu {
-        let window = Arc::new(
-            el.create_window(
-                Window::default_attributes()
-                    .with_title("rustora")
-                    .with_resizable(false)
-                    .with_fullscreen(self.fullscreen.clone())
-                    .with_inner_size(winit::dpi::PhysicalSize::new(self.size.0, self.size.1)),
-            )
-            .expect("create window"),
-        );
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
-            el.owned_display_handle(),
-        )));
-        let surface = instance.create_surface(window.clone()).expect("create surface");
-        let adapter = rustora_render::pollster_block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+/// Creates the window. In a browser, its canvas goes at the end of the page body.
+fn create_window(el: &ActiveEventLoop, size: (u32, u32), fullscreen: Option<Fullscreen>) -> Arc<Window> {
+    let attributes = Window::default_attributes()
+        .with_title("rustora")
+        .with_resizable(false)
+        .with_fullscreen(fullscreen)
+        .with_inner_size(winit::dpi::PhysicalSize::new(size.0, size.1));
+    #[cfg(target_arch = "wasm32")]
+    let attributes = winit::platform::web::WindowAttributesExtWebSys::with_append(attributes, true);
+    Arc::new(el.create_window(attributes).expect("create window"))
+}
+
+/// Connects the graphics device to the surface of `window`. A browser without a WebGPU adapter gets WebGL2.
+async fn connect_gpu(descriptor: wgpu::InstanceDescriptor, window: Arc<Window>, no_vsync: bool) -> Gpu {
+    let instance = wgpu::util::new_instance_with_webgpu_detection(descriptor).await;
+    let surface = instance.create_surface(window.clone()).expect("create surface");
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),
             ..Default::default()
-        }))
+        })
+        .await
         .expect("graphics adapter");
-        let (device, queue) =
-            rustora_render::pollster_block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("graphics device");
-        let size = window.inner_size();
-        let mut config = surface
-            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
-            .expect("surface config");
-        let caps = surface.get_capabilities(&adapter);
-        config.format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(config.format);
-        config.present_mode = present_mode(!self.no_vsync);
-        let vsync_optional = caps
-            .present_modes
-            .iter()
-            .any(|m| matches!(m, wgpu::PresentMode::Immediate | wgpu::PresentMode::Mailbox));
-        surface.configure(&device, &config);
-        let backend = GpuBackend::new(device, queue, config.format);
-        Gpu {
-            window,
-            surface: Surface { surface, config, backend },
-            vsync_optional,
+    #[cfg(not(target_arch = "wasm32"))]
+    let limits = wgpu::Limits::default();
+    #[cfg(target_arch = "wasm32")]
+    let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
+    let descriptor = wgpu::DeviceDescriptor {
+        required_limits: limits,
+        ..Default::default()
+    };
+    let (device, queue) = adapter.request_device(&descriptor).await.expect("graphics device");
+    let size = window.inner_size();
+    let mut config = surface
+        .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+        .expect("surface config");
+    let caps = surface.get_capabilities(&adapter);
+    config.format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(config.format);
+    config.present_mode = present_mode(!no_vsync);
+    let vsync_optional = caps
+        .present_modes
+        .iter()
+        .any(|m| matches!(m, wgpu::PresentMode::Immediate | wgpu::PresentMode::Mailbox));
+    surface.configure(&device, &config);
+    let backend = GpuBackend::new(device, queue, config.format);
+    Gpu {
+        window,
+        surface: Surface { surface, config, backend },
+        vsync_optional,
+    }
+}
+
+impl App {
+    /// Creates the window and starts its graphics connection. Natively it is ready at once; in a browser it
+    /// arrives later through [`App::take_arriving_gpu`].
+    fn create_gpu(&mut self, el: &ActiveEventLoop) {
+        let window = create_window(el, self.size, self.fullscreen.clone());
+        let descriptor = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(el.owned_display_handle()));
+        let connect = connect_gpu(descriptor, window, self.no_vsync);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.gpu_ready(rustora_render::pollster_block_on(connect));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let (arriving, proxy) = (self.arriving_gpu.clone(), self.proxy.clone());
+            wasm_bindgen_futures::spawn_local(async move {
+                *arriving.borrow_mut() = Some(connect.await);
+                let _ = proxy.send_event(Wake);
+            });
         }
+    }
+
+    /// Takes the graphics connection once it arrived.
+    #[cfg(target_arch = "wasm32")]
+    fn take_arriving_gpu(&mut self) {
+        let arrived = self.arriving_gpu.borrow_mut().take();
+        if let Some(gpu) = arrived {
+            self.gpu_ready(gpu);
+        }
+    }
+
+    /// Shows a black frame and starts the simulation.
+    fn gpu_ready(&mut self, mut gpu: Gpu) {
+        let window = gpu.window.clone();
+        gpu.surface.present_black(|| window.pre_present_notify());
+        self.gpu = Some(gpu);
+        self.start_sim();
     }
 
     /// Starts the simulation once the window exists.
@@ -369,6 +431,8 @@ impl App {
 
     /// Takes the messages of the simulation thread.
     fn receive(&mut self, el: &ActiveEventLoop) {
+        #[cfg(target_arch = "wasm32")]
+        self.take_arriving_gpu();
         let Some(sim) = &self.sim else { return };
         let messages: Vec<ToMain> = sim.rx.try_iter().collect();
         for message in messages {
@@ -474,10 +538,10 @@ impl App {
     }
 
     /// Tells the simulation thread to quit and waits for it. A panic of the simulation thread goes on here.
+    #[cfg(not(target_arch = "wasm32"))]
     fn shut_down(mut self) {
         let Some(sim) = self.sim.take() else { return };
         match sim.runner {
-            #[cfg(not(target_arch = "wasm32"))]
             Runner::Thread { tx, thread } => {
                 let _ = tx.send(ToSim::Quit);
                 drop(sim.rx);
@@ -492,12 +556,9 @@ impl App {
 
 impl App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.gpu.is_none() {
-            let mut gpu = self.create_gpu(el);
-            let window = gpu.window.clone();
-            gpu.surface.present_black(|| window.pre_present_notify());
-            self.gpu = Some(gpu);
-            self.start_sim();
+        if self.gpu.is_none() && !self.gpu_requested {
+            self.gpu_requested = true;
+            self.create_gpu(el);
         }
     }
 

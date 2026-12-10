@@ -29,6 +29,9 @@ web-time = "1"
 rustora-server = { path = "../rustora-server" }
 arboard = "3"
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen-futures = "0.4"
+
 [features]
 ## The Lua map scripts (rustora-scripting); the browser build goes without.
 default = ["lua"]

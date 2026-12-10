@@ -2907,6 +2907,7 @@ dependencies = [
  "rustora-scripting",
  "rustora-server",
  "rustora-ui",
+ "wasm-bindgen-futures",
  "web-time",
  "winit",
 ]
@@ -3139,6 +3140,18 @@ dependencies = [
  "swash",
  "unic-langid",
  "web-time",
+]
+
+[[package]]
+name = "rustora-web"
+version = "0.1.16"
+dependencies = [
+ "log",
+ "rustora-app",
+ "rustora-core",
+ "wasm-bindgen",
+ "web-sys",
+ "zip",
 ]
 
 [[package]]
@@ -4155,6 +4168,7 @@ dependencies = [
  "thiserror 2.0.21",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
+ "wgpu-core-deps-wasm",
  "wgpu-core-deps-windows-linux-android",
  "wgpu-hal",
  "wgpu-naga-bridge",
@@ -4175,6 +4189,15 @@ name = "wgpu-core-deps-emscripten"
 version = "30.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d98b86cf4abf524a902dd35f18ca6a3f08fc2ae9847c8f10b48e30491b1f0b86"
+dependencies = [
+ "wgpu-hal",
+]
+
+[[package]]
+name = "wgpu-core-deps-wasm"
+version = "30.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b20f43aeb9962d05e61e3ccb717e2e27ba1b04e979d4ca7e361384f8ee03db56"
 dependencies = [
  "wgpu-hal",
 ]
