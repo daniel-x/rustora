@@ -265,7 +265,9 @@ async function main() {
     navigator.storage.persist();
   }
   status.textContent = "Loading the game data...";
-  const bundle = await fetch("data.zip");
+  const params = new URLSearchParams(location.search);
+  const mod = params.get("mod") === "cnc" ? "cnc" : "ra";
+  const bundle = await fetch("data-" + mod + ".zip");
   wasm.add_archive("/engine", new Uint8Array(await bundle.arrayBuffer()));
   if (root) {
     status.textContent = "Loading the stored files...";
@@ -276,7 +278,7 @@ async function main() {
   globalThis.rustoraFetchAsset = fetchAsset;
   globalThis.rustoraTransport = transport;
   status.remove();
-  wasm.run(new URLSearchParams(location.search).getAll("arg"));
+  wasm.run([...(mod === "ra" ? [] : ["Game.Mod=" + mod]), ...params.getAll("arg")]);
 }
 
 main().catch((e) => {
