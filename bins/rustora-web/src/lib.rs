@@ -20,6 +20,27 @@ extern "C" {
     /// Writes `data` to the file at `path` in the browser storage, or removes the file without `data`.
     #[wasm_bindgen(js_name = rustoraPersist)]
     fn persist(path: &str, data: Option<Box<[u8]>>);
+
+    /// Downloads the whitelisted file at `url` through a server with an asset proxy. Calls `progress(read, total)`
+    /// on the way and resolves to the bytes of the file.
+    #[wasm_bindgen(js_name = rustoraFetchAsset)]
+    fn fetch_asset(url: &str, progress: &Closure<dyn Fn(f64, f64)>) -> js_sys::Promise;
+}
+
+/// Carries out the downloads of the content installer with `rustoraFetchAsset` of the page.
+fn fetch_through_page(url: String, progress: rustora_net::assets::Progress, done: rustora_net::assets::Done) {
+    let progress = Closure::<dyn Fn(f64, f64)>::new(move |read: f64, total: f64| {
+        progress(read as u64, (total > 0.0).then_some(total as u64));
+    });
+    let promise = fetch_asset(&url, &progress);
+    wasm_bindgen_futures::spawn_local(async move {
+        let result = wasm_bindgen_futures::JsFuture::from(promise).await;
+        drop(progress);
+        done(match result {
+            Ok(bytes) => Ok(js_sys::Uint8Array::new(&bytes).to_vec()),
+            Err(e) => Err(e.as_string().unwrap_or_else(|| format!("{e:?}"))),
+        });
+    });
 }
 
 /// Writes the log records to the console of the browser.
@@ -87,5 +108,6 @@ pub fn run(args: Vec<String>) {
         };
         persist(&path.to_string_lossy(), data);
     }));
+    rustora_net::assets::set_fetcher(std::rc::Rc::new(fetch_through_page));
     rustora_app::window::run(Path::new(ENGINE_DIR), SUPPORT_DIR, None, &args);
 }

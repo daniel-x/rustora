@@ -3,6 +3,7 @@
 
 //! OpenRA network protocol: order packets, replays and the lobby session.
 
+pub mod assets;
 pub mod beacon;
 pub mod binary;
 pub mod compact;

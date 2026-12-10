@@ -11,6 +11,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use rustora_net::assets;
 use rustora_net::webtransport::AssetResponse;
 
 /// The response starts with a status byte and the content length (u64, little endian); only [`STATUS_OK`] has content.
@@ -36,35 +37,6 @@ pub struct Source {
     pub url: String,
     pub size: Option<u64>,
 }
-
-const RA_QUICK_INSTALL: u64 = 13_502_031;
-const CNC_PACKAGES: u64 = 7_911_636;
-const OPENRA_RELEASE: u64 = 36_266_878;
-
-/// The whitelist: the mirrors of the RA quick install and the C&C base files of `downloads.yaml`, and the OpenRA
-/// release archive of `ASSETS.md`.
-const WHITELIST: &[(&str, Option<u64>)] = &[
-    ("https://openra.baxxster.no/openra/ra-quickinstall.zip", Some(RA_QUICK_INSTALL)),
-    ("https://openra.ppmsite.com/ra-quickinstall.zip", Some(RA_QUICK_INSTALL)),
-    (
-        "https://republic.community/hosted/files/command-and-conquer/openra/ra-quickinstall.zip",
-        Some(RA_QUICK_INSTALL),
-    ),
-    ("https://openra.0x47.net/ra-quickinstall.zip", Some(RA_QUICK_INSTALL)),
-    ("https://openra.ppmsite.com/cnc-packages.zip", Some(CNC_PACKAGES)),
-    ("https://srvdonate.ut.mephi.ru/openra/cnc-packages.zip", Some(CNC_PACKAGES)),
-    ("https://openra.baxxster.no/openra/cnc-packages.zip", Some(CNC_PACKAGES)),
-    ("https://openra.0x47.net/cnc-packages.zip", Some(CNC_PACKAGES)),
-    (
-        "https://republic.community/hosted/files/command-and-conquer/openra/cnc-packages.zip",
-        Some(CNC_PACKAGES),
-    ),
-    (
-        "https://github.com/OpenRA/OpenRA/archive/refs/tags/release-20250330.zip",
-        Some(OPENRA_RELEASE),
-    ),
-    ("https://codeload.github.com/OpenRA/OpenRA/zip/refs/tags/release-20250330", None),
-];
 
 /// The proxy with its whitelist and the downloads that run.
 pub struct AssetProxy {
@@ -107,7 +79,9 @@ impl AssetProxy {
     pub fn shared() -> &'static AssetProxy {
         static PROXY: OnceLock<AssetProxy> = OnceLock::new();
         PROXY.get_or_init(|| {
-            let sources = WHITELIST.iter().map(|&(url, size)| Source { url: url.into(), size }).collect();
+            let files = assets::FILES.iter().flat_map(|f| f.urls.iter().map(|url| (*url, Some(f.size))));
+            let redirects = assets::REDIRECT_TARGETS.iter().map(|url| (*url, None));
+            let sources = files.chain(redirects).map(|(url, size)| Source { url: url.into(), size }).collect();
             AssetProxy::new(sources)
         })
     }
@@ -351,7 +325,7 @@ mod tests {
     #[ignore = "downloads about 58 MB from the internet"]
     fn the_whitelist_downloads_from_the_internet() {
         let proxy = AssetProxy::shared();
-        for url in [WHITELIST[0].0, WHITELIST[4].0, WHITELIST[9].0] {
+        for url in assets::FILES.iter().map(|f| f.urls[0]) {
             let (status, size, body) = request(proxy, url);
             assert_eq!((status, body.len() as u64), (STATUS_OK, size), "{url}");
         }

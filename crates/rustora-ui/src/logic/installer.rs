@@ -7,6 +7,7 @@
 
 use rustora_core::hash::HashSet;
 use std::cell::{Cell, RefCell};
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -19,6 +20,7 @@ use rustora_client::installer::{
     package_tooltip, sha1_file, source_availability, write_install_log,
 };
 use rustora_fs::Platform;
+#[cfg(not(target_arch = "wasm32"))]
 use rustora_net::web;
 
 use crate::fluent::MessageArg;
@@ -156,7 +158,8 @@ pub fn create_prompt(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<Ref
 
 /// Opens the download panel for the first of `keys` and, once it succeeded, for the next one; `on_done` runs after
 /// the last. C# Quick Install downloads only `QuickDownload`; rustora also fetches the other missing required
-/// packages with a download, such as the OpenRA assets that it does not ship.
+/// packages with a download, such as the OpenRA assets that it does not ship, unless an earlier download of the chain
+/// brought them.
 fn download_chain(ui: &mut Ui, ctx: Rc<InstallerContext>, mut keys: Vec<String>, on_done: Action) {
     if keys.is_empty() {
         on_done(ui);
@@ -169,12 +172,23 @@ fn download_chain(ui: &mut Ui, ctx: Rc<InstallerContext>, mut keys: Vec<String>,
         .unwrap_or_else(|| panic!("Mod download `{key}` definition not found."))
         .clone();
     let next_ctx = ctx.clone();
-    let next: Action = Rc::new(move |ui| download_chain(ui, next_ctx.clone(), keys.clone(), on_done.clone()));
+    let next: Action = Rc::new(move |ui| {
+        let needed = keys.iter().filter(|k| still_needed(&next_ctx, k)).cloned().collect();
+        download_chain(ui, next_ctx.clone(), needed, on_done.clone())
+    });
     let panel_args = WidgetArgs::default()
         .with_value("content", ctx)
         .with_value("download", download)
         .with_action("onSuccess", next);
     ui.open_window("PACKAGE_DOWNLOAD_PANEL", panel_args);
+}
+
+/// A required package of the download `key` is still missing; an earlier download of the chain may have brought it.
+fn still_needed(ctx: &InstallerContext, key: &str) -> bool {
+    ctx.content
+        .packages
+        .iter()
+        .any(|p| p.download.as_deref() == Some(key) && p.required && !p.is_installed(&ctx.platform))
 }
 
 /// Port of `ModContentInstallerLogic`.
@@ -381,6 +395,7 @@ fn download_status(host: &str, read: u64, total: Option<u64>) -> StatusMessage {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run_download(download: &ModDownload, platform: &Platform, random: usize, cancelled: &AtomicBool, events: &Sender<DownloadEvent>) {
     let send = |event| {
         let _ = events.send(event);
@@ -424,10 +439,61 @@ fn run_download(download: &ModDownload, platform: &Platform, random: usize, canc
         }
     }
 
+    verify_and_extract(download, &temp.0, platform, &send);
+}
+
+/// The download of a browser build: a server with an asset proxy fetches a whitelisted mirror of the file, and the
+/// archive goes to memory before its check and extraction.
+#[cfg(target_arch = "wasm32")]
+fn fetch_through_server(
+    download: ModDownload,
+    platform: Platform,
+    random: usize,
+    cancelled: Arc<AtomicBool>,
+    events: Sender<DownloadEvent>,
+) {
+    let urls = rustora_net::assets::urls_of(download.mirror_list.as_deref(), download.url.as_deref());
+    let Some(url) = urls.get(random % urls.len().max(1)) else {
+        let _ = events.send(DownloadEvent::Error(StatusMessage::new("label-mirror-selection-failed")));
+        return;
+    };
+    let host = host_of(url);
+    let _ = events.send(DownloadEvent::Host(host.clone()));
+    let _ = events.send(DownloadEvent::Status(download_status(&host, 0, None)));
+    let progress_events = events.clone();
+    let progress = move |read: u64, total: Option<u64>| {
+        if let Some(total) = total.filter(|t| *t > 0) {
+            let _ = progress_events.send(DownloadEvent::Progress((100 * read / total) as i32));
+            let _ = progress_events.send(DownloadEvent::Indeterminate(false));
+        }
+        let _ = progress_events.send(DownloadEvent::Status(download_status(&host, read, total)));
+    };
+    let (url, failed_url) = (url.to_string(), url.to_string());
+    let done = move |result: Result<Vec<u8>, String>| {
+        if cancelled.load(Ordering::Relaxed) {
+            return;
+        }
+        let send = |event| {
+            let _ = events.send(event);
+        };
+        let temp = TempFile(PathBuf::from(format!("/tmp/rustora-download-{random}.tmp")));
+        match result.and_then(|data| rustora_core::disk::write(&temp.0, data).map_err(|e| e.to_string())) {
+            Ok(()) => verify_and_extract(&download, &temp.0, &platform, &send),
+            Err(e) => {
+                write_install_log(&platform, &format!("Download from {failed_url} failed: {e}"));
+                send(DownloadEvent::Error(StatusMessage::new("label-download-failed")));
+            }
+        }
+    };
+    rustora_net::assets::fetch(url, Box::new(progress), Box::new(done));
+}
+
+/// Checks the SHA1 of the downloaded archive at `path` and extracts its entries.
+fn verify_and_extract(download: &ModDownload, path: &Path, platform: &Platform, send: &dyn Fn(DownloadEvent)) {
     if let Some(expected) = &download.sha1 {
         send(DownloadEvent::Indeterminate(true));
         send(DownloadEvent::Status(StatusMessage::new("label-verifying-archive")));
-        if !sha1_file(&temp.0).is_ok_and(|hash| hash.eq_ignore_ascii_case(expected)) {
+        if !sha1_file(path).is_ok_and(|hash| hash.eq_ignore_ascii_case(expected)) {
             send(DownloadEvent::Error(StatusMessage::new("label-archive-validation-failed")));
             return;
         }
@@ -440,7 +506,7 @@ fn run_download(download: &ModDownload, platform: &Platform, random: usize, canc
             StatusMessage::new("label-extracting-archive-entry").text("entry", entry),
         ));
     };
-    match extract_download(download, &temp.0, platform, &on_entry) {
+    match extract_download(download, path, platform, &on_entry) {
         Ok(()) => send(DownloadEvent::Success),
         Err(_) => send(DownloadEvent::Error(StatusMessage::new("label-archive-extraction-failed"))),
     }
@@ -472,7 +538,10 @@ impl DownloadLogic {
         self.cancelled = Arc::new(AtomicBool::new(false));
         let (download, platform, cancelled) = (self.download.clone(), self.ctx.platform.clone(), self.cancelled.clone());
         let random = cosmetic_random(usize::MAX);
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || run_download(&download, &platform, random, &cancelled, &sender));
+        #[cfg(target_arch = "wasm32")]
+        fetch_through_server(download, platform, random, cancelled, sender);
     }
 
     fn set_status(&self, ui: &mut Ui, text: &str) {

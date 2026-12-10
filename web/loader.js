@@ -7,6 +7,10 @@
 import init, { add_archive, add_file, run } from "./rustora_web.js";
 
 const SUPPORT = "/support/";
+// The servers with an asset proxy (`host:port`) that download the game content for the page, tried in order. The
+// `assets` parameters of the page address go first.
+const ASSET_SERVERS = [];
+const ASSET_STATUS = ["ok", "denied", "busy", "the upstream server failed"];
 const status = document.getElementById("status");
 
 async function opfsRoot() {
@@ -61,6 +65,77 @@ function persister(root) {
   };
 }
 
+function assetServers() {
+  return [...new URLSearchParams(location.search).getAll("assets"), ...ASSET_SERVERS];
+}
+
+// Reads the response of an asset download: status (u8), length (u64, little endian) and for status 0 the file.
+async function readAsset(readable, progress) {
+  const reader = readable.getReader();
+  const head = new Uint8Array(9);
+  let headFilled = 0;
+  let file = null;
+  let filled = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) {
+      break;
+    }
+    let chunk = value;
+    if (headFilled < head.length) {
+      const take = Math.min(head.length - headFilled, chunk.length);
+      head.set(chunk.subarray(0, take), headFilled);
+      headFilled += take;
+      chunk = chunk.subarray(take);
+      if (headFilled < head.length) {
+        continue;
+      }
+      if (head[0] !== 0) {
+        throw new Error(ASSET_STATUS[head[0]] || "status " + head[0]);
+      }
+      file = new Uint8Array(Number(new DataView(head.buffer).getBigUint64(1, true)));
+    }
+    if (filled + chunk.length > file.length) {
+      throw new Error("the server sent more than announced");
+    }
+    file.set(chunk, filled);
+    filled += chunk.length;
+    progress(filled, file.length);
+  }
+  if (file === null || filled < file.length) {
+    throw new Error("the download broke off");
+  }
+  return file;
+}
+
+async function fetchAssetFrom(server, url, progress) {
+  const transport = new WebTransport("https://" + server + "/assets");
+  await transport.ready;
+  try {
+    const stream = await transport.createBidirectionalStream();
+    const writer = stream.writable.getWriter();
+    await writer.write(new TextEncoder().encode(url));
+    await writer.close();
+    return await readAsset(stream.readable, progress);
+  } finally {
+    transport.close();
+  }
+}
+
+// Downloads a whitelisted file of the content installer through the first asset server that delivers it.
+async function fetchAsset(url, progress) {
+  const failures = [];
+  for (const server of assetServers()) {
+    try {
+      return await fetchAssetFrom(server, url, progress);
+    } catch (e) {
+      console.warn("Asset download from", server, "failed:", e);
+      failures.push(server + ": " + e.message);
+    }
+  }
+  throw failures.length > 0 ? failures.join("; ") : "no asset server is configured";
+}
+
 async function main() {
   await init();
   const root = await opfsRoot();
@@ -75,6 +150,7 @@ async function main() {
     await loadDirectory(root, SUPPORT);
   }
   globalThis.rustoraPersist = persister(root);
+  globalThis.rustoraFetchAsset = fetchAsset;
   status.remove();
   run(new URLSearchParams(location.search).getAll("arg"));
 }

@@ -3146,10 +3146,13 @@ dependencies = [
 name = "rustora-web"
 version = "0.1.16"
 dependencies = [
+ "js-sys",
  "log",
  "rustora-app",
  "rustora-core",
+ "rustora-net",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-sys",
  "zip",
 ]
