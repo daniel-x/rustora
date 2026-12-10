@@ -272,6 +272,23 @@ fn create_window(el: &ActiveEventLoop, size: (u32, u32), fullscreen: Option<Full
     Arc::new(el.create_window(attributes).expect("create window"))
 }
 
+/// Shows `cursor` on `window`, or hides the cursor. A browser does it after the current event: winit holds the canvas
+/// while it reports a resize, also to the handlers that run in that report, and a cursor change needs the canvas.
+fn show_cursor(window: &Arc<Window>, cursor: Option<winit::window::Cursor>) {
+    let window = window.clone();
+    let apply = move || match cursor {
+        Some(cursor) => {
+            window.set_cursor(cursor);
+            window.set_cursor_visible(true);
+        }
+        None => window.set_cursor_visible(false),
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    apply();
+    #[cfg(target_arch = "wasm32")]
+    wasm_bindgen_futures::spawn_local(async move { apply() });
+}
+
 /// Connects the graphics device to the surface of `window`. A browser without a WebGPU adapter gets WebGL2.
 async fn connect_gpu(descriptor: wgpu::InstanceDescriptor, window: Arc<Window>, no_vsync: bool) -> Gpu {
     let instance = wgpu::util::new_instance_with_webgpu_detection(descriptor).await;
@@ -495,15 +512,13 @@ impl App {
                     .expect("valid cursor image");
                 self.hardware_cursors.insert(key, el.create_custom_cursor(source));
             }
-            CursorChange::Show(ShownCursor::Hidden) => gpu.window.set_cursor_visible(false),
+            CursorChange::Show(ShownCursor::Hidden) => show_cursor(&gpu.window, None),
             CursorChange::Show(ShownCursor::Link) => {
-                gpu.window.set_cursor(winit::window::CursorIcon::Pointer);
-                gpu.window.set_cursor_visible(true);
+                show_cursor(&gpu.window, Some(winit::window::CursorIcon::Pointer.into()));
             }
             CursorChange::Show(ShownCursor::Mod(name, frame)) => {
                 if let Some(cursor) = self.hardware_cursors.get(&(name, frame)) {
-                    gpu.window.set_cursor(cursor.clone());
-                    gpu.window.set_cursor_visible(true);
+                    show_cursor(&gpu.window, Some(cursor.clone().into()));
                 }
             }
         }
