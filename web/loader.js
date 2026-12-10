@@ -12,6 +12,50 @@ let wasm = null;
 const ASSET_SERVERS = ["91.99.233.204:443"];
 const ASSET_STATUS = ["ok", "denied", "busy", "the upstream server failed"];
 const status = document.getElementById("status");
+const statusText = document.getElementById("text");
+const bar = document.getElementById("bar");
+
+function megabytes(bytes) {
+  return (bytes / 1048576).toFixed(1) + " MB";
+}
+
+// Shows `text` with the progress `done` of `total`; without a total the bar shows that something runs.
+function showProgress(text, done, total) {
+  statusText.textContent = total ? text + ": " + megabytes(done) + " of " + megabytes(total) : text + ": " + megabytes(done);
+  bar.classList.toggle("unknown", !total);
+  bar.firstElementChild.style.width = total ? Math.min(100, (100 * done) / total) + "%" : "";
+}
+
+// Downloads `url` with progress. A compressed response announces the compressed length, which the decompressed bytes
+// exceed, so its progress has no total.
+async function download(url, text) {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(url + ": status " + response.status);
+  }
+  const length = Number(response.headers.get("content-length")) || 0;
+  const total = response.headers.get("content-encoding") ? 0 : length;
+  const reader = response.body.getReader();
+  const parts = [];
+  let received = 0;
+  showProgress(text, 0, total);
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) {
+      break;
+    }
+    parts.push(value);
+    received += value.length;
+    showProgress(text, received, total);
+  }
+  const bytes = new Uint8Array(received);
+  let offset = 0;
+  for (const part of parts) {
+    bytes.set(part, offset);
+    offset += part.length;
+  }
+  return bytes;
+}
 
 async function opfsRoot() {
   try {
@@ -22,14 +66,26 @@ async function opfsRoot() {
   }
 }
 
-async function loadDirectory(dir, prefix) {
+// The files below `dir` as [path, file] with the path below `prefix`.
+async function storedFiles(dir, prefix, files) {
   for await (const [name, handle] of dir.entries()) {
     if (handle.kind === "directory") {
-      await loadDirectory(handle, prefix + name + "/");
+      await storedFiles(handle, prefix + name + "/", files);
     } else {
-      const file = await handle.getFile();
-      wasm.add_file(prefix + name, new Uint8Array(await file.arrayBuffer()));
+      files.push([prefix + name, await handle.getFile()]);
     }
+  }
+  return files;
+}
+
+async function loadStoredFiles(root) {
+  const files = await storedFiles(root, SUPPORT, []);
+  const total = files.reduce((sum, [, file]) => sum + file.size, 0);
+  let done = 0;
+  for (const [path, file] of files) {
+    showProgress("Loading the stored files", done, total);
+    wasm.add_file(path, new Uint8Array(await file.arrayBuffer()));
+    done += file.size;
   }
 }
 
@@ -259,19 +315,16 @@ function resumeAudioOnInput() {
 async function main() {
   resumeAudioOnInput();
   wasm = await import("./rustora_web.js");
-  await wasm.default();
+  await wasm.default({ module_or_path: await download("rustora_web_bg.wasm", "Downloading the game") });
   const root = await opfsRoot();
   if (navigator.storage && navigator.storage.persist) {
     navigator.storage.persist();
   }
-  status.textContent = "Loading the game data...";
   const params = new URLSearchParams(location.search);
   const mod = params.get("mod") === "cnc" ? "cnc" : "ra";
-  const bundle = await fetch("data-" + mod + ".zip");
-  wasm.add_archive("/engine", new Uint8Array(await bundle.arrayBuffer()));
+  wasm.add_archive("/engine", await download("data-" + mod + ".zip", "Downloading the game data"));
   if (root) {
-    status.textContent = "Loading the stored files...";
-    await loadDirectory(root, SUPPORT);
+    await loadStoredFiles(root);
   }
   globalThis.rustoraPersist = persister(root);
   globalThis.rustoraFetch = rustoraFetch;
@@ -282,6 +335,7 @@ async function main() {
 }
 
 main().catch((e) => {
-  status.textContent = "rustora could not start: " + e;
+  statusText.textContent = "rustora could not start: " + e;
+  bar.remove();
   console.error(e);
 });

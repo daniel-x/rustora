@@ -7,11 +7,14 @@
   html, body { margin: 0; height: 100%; background: #000; color: #ccc; font: 14px sans-serif; }
   body { overflow: hidden; }
   canvas { display: block; width: 100vw; height: 100vh; outline: none; }
-  #status { position: absolute; top: 1em; width: 100%; text-align: center; }
+  #status { position: absolute; top: 40%; width: 100%; text-align: center; }
+  #bar { width: 320px; height: 10px; margin: 0.6em auto 0; border: 1px solid #844; }
+  #bar div { width: 0; height: 100%; background: #c33; }
+  #bar.unknown div { width: 100%; background: repeating-linear-gradient(45deg, #833 0 10px, #c33 10px 20px); }
 </style>
 </head>
 <body>
-<div id="status">Loading...</div>
+<div id="status"><div id="text">Loading...</div><div id="bar"><div></div></div></div>
 <script type="module" src="loader.js"></script>
 </body>
 </html>
