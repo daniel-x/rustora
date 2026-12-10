@@ -4,9 +4,9 @@
 // Loads rustora in the browser: the WebAssembly module, the engine data bundle, and the support directory from the
 // origin private file system (OPFS), which keeps the settings, the downloaded content, the maps and the replays.
 
-import init, { add_archive, add_file, run } from "./rustora_web.js";
-
 const SUPPORT = "/support/";
+// The module, imported once the audio contexts are watched, since its bindings keep the constructor they find.
+let wasm = null;
 // The servers with an asset proxy (`host:port`) that download the game content for the page, tried in order. The
 // `assets` parameters of the page address go first.
 const ASSET_SERVERS = [];
@@ -28,7 +28,7 @@ async function loadDirectory(dir, prefix) {
       await loadDirectory(handle, prefix + name + "/");
     } else {
       const file = await handle.getFile();
-      add_file(prefix + name, new Uint8Array(await file.arrayBuffer()));
+      wasm.add_file(prefix + name, new Uint8Array(await file.arrayBuffer()));
     }
   }
 }
@@ -232,15 +232,41 @@ async function rustoraFetch(url) {
   return new Uint8Array(await response.arrayBuffer());
 }
 
+// Browsers start an audio context suspended until the user interacts with the page; the first click or key press
+// resumes the contexts of the game.
+function resumeAudioOnInput() {
+  const contexts = [];
+  const Original = globalThis.AudioContext;
+  if (!Original) {
+    return;
+  }
+  globalThis.AudioContext = class extends Original {
+    constructor(...args) {
+      super(...args);
+      contexts.push(this);
+    }
+  };
+  const resume = () => {
+    for (const context of contexts) {
+      context.resume().catch(() => {});
+    }
+  };
+  for (const event of ["pointerdown", "keydown"]) {
+    window.addEventListener(event, resume, { capture: true });
+  }
+}
+
 async function main() {
-  await init();
+  resumeAudioOnInput();
+  wasm = await import("./rustora_web.js");
+  await wasm.default();
   const root = await opfsRoot();
   if (navigator.storage && navigator.storage.persist) {
     navigator.storage.persist();
   }
   status.textContent = "Loading the game data...";
   const bundle = await fetch("data.zip");
-  add_archive("/engine", new Uint8Array(await bundle.arrayBuffer()));
+  wasm.add_archive("/engine", new Uint8Array(await bundle.arrayBuffer()));
   if (root) {
     status.textContent = "Loading the stored files...";
     await loadDirectory(root, SUPPORT);
@@ -250,7 +276,7 @@ async function main() {
   globalThis.rustoraFetchAsset = fetchAsset;
   globalThis.rustoraTransport = transport;
   status.remove();
-  run(new URLSearchParams(location.search).getAll("arg"));
+  wasm.run(new URLSearchParams(location.search).getAll("arg"));
 }
 
 main().catch((e) => {
