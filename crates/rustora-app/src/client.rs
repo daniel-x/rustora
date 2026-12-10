@@ -1719,7 +1719,7 @@ impl Client {
 
     /// `Game.JoinReplay`: the session of the replay replaces the lobby, and the world starts at once.
     fn join_replay(&mut self, path: &str) {
-        let replay = std::fs::read(path)
+        let replay = rustora_core::disk::read(path)
             .map_err(|e| e.to_string())
             .and_then(|data| Replay::parse(&data).map_err(|e| e.to_string()));
         let mut replay = match replay {
@@ -1765,7 +1765,7 @@ impl Client {
             .map_or(0, |info| info.root.final_game_tick);
         let distance = self.services.settings.borrow().graphics.viewport_distance;
         let snapshot = self.replay_snapshot.take().and_then(|p| {
-            std::fs::read(&p)
+            rustora_core::disk::read(&p)
                 .inspect_err(|e| log::error!("cannot read the state snapshot {p}: {e}"))
                 .ok()
         });

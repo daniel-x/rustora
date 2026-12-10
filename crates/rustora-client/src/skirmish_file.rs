@@ -46,7 +46,7 @@ fn slot_setup(yaml: &MiniYaml) -> SlotSetup {
 
 /// The setup of the skirmish file at `path`, or `None` if it is missing, unreadable or names no map.
 pub fn read(path: &Path) -> Option<LobbySetup> {
-    let data = std::fs::read(path).ok()?;
+    let data = rustora_core::disk::read(path).ok()?;
     let nodes = MiniYaml::from_bytes(&data, "skirmish", true).ok()?;
     let section = |key: &str| nodes.iter().find(|n| n.key == key).map(|n| &n.value);
     let map = section("Map")?.value_str().to_string();
@@ -93,7 +93,7 @@ pub fn write(path: &Path, session: &Session) {
         MiniYamlNode::new("Player", slot_yaml(player)),
         MiniYamlNode::new("Bots", MiniYaml::new(None, bots)),
     ];
-    if let Err(e) = std::fs::write(path, nodes_to_string(&nodes)) {
+    if let Err(e) = rustora_core::disk::write(path, nodes_to_string(&nodes)) {
         log::info!(target: "client", "Cannot write the skirmish settings: {e}");
     }
 }

@@ -24,14 +24,13 @@ const SAVE_EXTENSION: &str = "orasav";
 
 /// The saves below `dir`, the most recently written first.
 fn save_paths(dir: &Path) -> Vec<PathBuf> {
-    fn collect(dir: &Path, out: &mut Vec<(std::time::SystemTime, PathBuf)>) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
+    fn collect(dir: &Path, out: &mut Vec<(web_time::SystemTime, PathBuf)>) {
+        let Ok(paths) = rustora_core::disk::read_dir(dir) else { return };
+        for path in paths {
+            if rustora_core::disk::is_dir(&path) {
                 collect(&path, out);
             } else if path.extension().is_some_and(|e| e == SAVE_EXTENSION) {
-                let modified = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                let modified = rustora_core::disk::modified(&path).unwrap_or(web_time::UNIX_EPOCH);
                 out.push((modified, path));
             }
         }
@@ -57,9 +56,12 @@ fn invalid_file_name_char(c: char) -> bool {
 }
 
 fn modified_text(path: &Path) -> String {
-    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    modified.map_or_else(String::new, |t| {
-        chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M:%S").to_string()
+    let modified = rustora_core::disk::modified(path)
+        .ok()
+        .and_then(|t| t.duration_since(web_time::UNIX_EPOCH).ok());
+    let time = modified.and_then(|d| chrono::DateTime::from_timestamp(d.as_secs() as i64, d.subsec_nanos()));
+    time.map_or_else(String::new, |t| {
+        t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string()
     })
 }
 
@@ -185,9 +187,9 @@ impl Browser {
     fn rename(&self, ui: &mut Ui, entry: &Rc<Entry>, new_name: &str) {
         let old = entry.path.borrow().clone();
         let new = self.base_path.join(format!("{new_name}.{SAVE_EXTENSION}"));
-        match std::fs::rename(&old, &new) {
+        match rustora_core::disk::rename(&old, &new) {
             Ok(()) => {
-                let _ = std::fs::rename(snapshot_path(&old), snapshot_path(&new));
+                let _ = rustora_core::disk::rename(snapshot_path(&old), snapshot_path(&new));
                 *entry.path.borrow_mut() = new;
                 let title = ui.child(entry.item, "TITLE");
                 let name = new_name.to_string();
@@ -199,7 +201,7 @@ impl Browser {
 
     fn delete(&self, ui: &mut Ui, entry: &Rc<Entry>) {
         let path = entry.path.borrow().clone();
-        if let Err(e) = std::fs::remove_file(&path) {
+        if let Err(e) = rustora_core::disk::remove_file(&path) {
             let text = message_with(
                 ui,
                 "notification-save-deletion-failed",
@@ -209,7 +211,7 @@ impl Browser {
             log::debug!("{e}");
             return;
         }
-        let _ = std::fs::remove_file(snapshot_path(&path));
+        let _ = rustora_core::disk::remove_file(snapshot_path(&path));
         if self.selected.borrow().as_ref().is_some_and(|s| Rc::ptr_eq(s, entry)) {
             self.select(ui, None);
         }
@@ -247,7 +249,7 @@ impl Browser {
                 b.close(ui);
             })
         };
-        if self.base_path.join(&filename).exists() {
+        if rustora_core::disk::exists(self.base_path.join(&filename)) {
             let text = message_with(ui, "dialog-overwrite-save.prompt", &[("file", MessageArg::Text(&name))]);
             button_prompt_with_cancel(
                 ui,
@@ -277,7 +279,10 @@ impl Browser {
             let initial = file_stem(&entry.path.borrow());
             let (original, base) = (initial.clone(), b.base_path.clone());
             let validator = Rc::new(move |name: &str| {
-                name != original && !name.trim().is_empty() && !name.chars().any(invalid_file_name_char) && !base.join(name).exists()
+                name != original
+                    && !name.trim().is_empty()
+                    && !name.chars().any(invalid_file_name_char)
+                    && !rustora_core::disk::exists(base.join(name))
             });
             let b2 = b.clone();
             let on_accept = Rc::new(move |ui: &mut Ui, name: String| b2.rename(ui, &entry, &name));
@@ -392,7 +397,7 @@ pub fn create(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<RefCell<dy
         let title = world.map().title.clone();
         default_filename = title.clone();
         let mut attempt = 0;
-        while base_path.join(format!("{default_filename}.{SAVE_EXTENSION}")).exists() {
+        while rustora_core::disk::exists(base_path.join(format!("{default_filename}.{SAVE_EXTENSION}"))) {
             attempt += 1;
             default_filename = format!("{title} ({attempt})");
         }

@@ -68,7 +68,7 @@ impl FileSystem {
 
     pub fn open_package(&self, filename: &str) -> Option<Arc<dyn Package>> {
         let resolved = self.platform.resolve_path(filename);
-        if !resolved.contains('|') && Path::new(&resolved).is_dir() {
+        if !resolved.contains('|') && rustora_core::disk::is_dir(Path::new(&resolved)) {
             return Some(Arc::new(Folder::new(resolved)));
         }
         if let Some((parent, sub)) = self.package_containing(filename) {

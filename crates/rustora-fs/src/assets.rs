@@ -24,7 +24,7 @@ static OVERLAYS: RwLock<Vec<(PathBuf, PathBuf)>> = RwLock::new(Vec::new());
 /// Lets the folders inside `engine_dir` find the downloaded assets of `support_dir`. The latest registration of an
 /// engine directory wins.
 pub fn register_overlay(engine_dir: &Path, support_dir: &Path) {
-    let Ok(engine) = engine_dir.canonicalize() else {
+    let Ok(engine) = rustora_core::disk::canonicalize(engine_dir) else {
         return;
     };
     let overlay = support_dir.join(assets_subdir());
@@ -39,7 +39,7 @@ pub(crate) fn overlay_of(path: &Path) -> Option<PathBuf> {
     if list.is_empty() {
         return None;
     }
-    let canonical = path.canonicalize().ok()?;
+    let canonical = rustora_core::disk::canonicalize(path).ok()?;
     list.iter()
         .rev()
         .find_map(|(engine, overlay)| canonical.strip_prefix(engine).ok().map(|rel| overlay.join(rel)))

@@ -535,9 +535,9 @@ impl Settings {
             text.push('\n');
         }
         if let Some(dir) = self.file.parent() {
-            std::fs::create_dir_all(dir)?;
+            rustora_core::disk::create_dir_all(dir)?;
         }
-        std::fs::write(&self.file, text)
+        rustora_core::disk::write(&self.file, text)
     }
 
     /// `SanitizedServerName`.
@@ -552,7 +552,7 @@ impl Settings {
 }
 
 fn read_yaml(file: &Path) -> Vec<MiniYamlNode> {
-    let Ok(data) = std::fs::read(file) else {
+    let Ok(data) = rustora_core::disk::read(file) else {
         return Vec::new();
     };
     MiniYaml::from_bytes(&data, &file.to_string_lossy(), false).unwrap_or_else(|e| {

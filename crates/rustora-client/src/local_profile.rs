@@ -86,7 +86,7 @@ fn write_private(path: &Path, data: &str) -> std::io::Result<()> {
 
 #[cfg(not(unix))]
 fn write_private(path: &Path, data: &str) -> std::io::Result<()> {
-    std::fs::write(path, data)
+    rustora_core::disk::write(path, data)
 }
 
 /// The outcome of a profile request: the new state and the profile of a linked key.
@@ -124,8 +124,8 @@ impl LocalPlayerProfile {
             profile_data: None,
             generation: 0,
         };
-        if file_path.is_file() {
-            match std::fs::read_to_string(&file_path)
+        if rustora_core::disk::is_file(&file_path) {
+            match rustora_core::disk::read_to_string(&file_path)
                 .map_err(|e| e.to_string())
                 .and_then(|text| crypto_util::decode_key_file(&text))
             {
@@ -243,7 +243,7 @@ impl LocalPlayerProfile {
 }
 
 fn delete_keypair(inner: &mut Inner, file_path: &Path) {
-    if let Err(e) = std::fs::remove_file(file_path)
+    if let Err(e) = rustora_core::disk::remove_file(file_path)
         && e.kind() != std::io::ErrorKind::NotFound
     {
         log::warn!("Key deletion failed: {}: {e}", file_path.display());

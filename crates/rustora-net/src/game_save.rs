@@ -132,7 +132,7 @@ fn write_text(out: &mut Vec<u8>, text: &str) {
 impl GameSave {
     /// Reads an `.orasav` file.
     pub fn read(path: &Path) -> Result<GameSave, String> {
-        let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let data = rustora_core::disk::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         GameSave::parse(&data, &path.display().to_string())
     }
 
@@ -315,7 +315,7 @@ impl GameSave {
 
     /// `Save`.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        std::fs::write(path, self.serialize()?).map_err(|e| format!("{}: {e}", path.display()))
+        rustora_core::disk::write(path, self.serialize()?).map_err(|e| format!("{}: {e}", path.display()))
     }
 }
 

@@ -6,7 +6,6 @@
 //! thread turns into text. `ExtractBlast` and `ExtractMscab` are not ported, because only other mods use them.
 
 use rustora_core::hash::HashSet;
-use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -26,8 +25,8 @@ const SHOW_PERCENTAGE_THRESHOLD: u64 = 26_214_400;
 /// `Log.Write("install", ...)`: appends a line to `install.log`, whose absence the installation does not depend on.
 pub fn write_install_log(platform: &Platform, line: &str) {
     let dir = rustora_core::own_files::logs_dir(&platform.support_dir);
-    let result = fs::create_dir_all(&dir).and_then(|()| {
-        let mut file = File::options().create(true).append(true).open(dir.join("install.log"))?;
+    let result = rustora_core::disk::create_dir_all(&dir).and_then(|()| {
+        let mut file = rustora_core::disk::append(dir.join("install.log"))?;
         writeln!(file, "{line}")
     });
     if let Err(e) = result {
@@ -86,7 +85,9 @@ pub struct ModPackage {
 
 impl ModPackage {
     pub fn is_installed(&self, platform: &Platform) -> bool {
-        self.test_files.iter().all(|f| Path::new(&platform.resolve_path(f)).is_file())
+        self.test_files
+            .iter()
+            .all(|f| rustora_core::disk::is_file(Path::new(&platform.resolve_path(f))))
     }
 }
 
@@ -243,15 +244,15 @@ pub fn resolve_case_insensitive(path: &Path) -> PathBuf {
         } else {
             &resolved
         };
-        let found = fs::read_dir(dir).ok().and_then(|entries| {
-            entries
-                .flatten()
-                .map(|e| e.file_name())
+        let found = rustora_core::disk::read_dir(dir).ok().and_then(|paths| {
+            paths
+                .into_iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_os_string()))
                 .find(|n| n.to_string_lossy().to_lowercase() == wanted)
         });
         match found {
             Some(n) => resolved.push(n),
-            None if resolved.join(name).exists() => resolved.push(name),
+            None if rustora_core::disk::exists(resolved.join(name)) => resolved.push(name),
             None => {
                 resolved.extend(components[i..].iter());
                 return resolved;
@@ -267,7 +268,7 @@ fn hash_hex(hasher: Sha1) -> String {
 
 /// `CryptoUtil.SHA1Hash` of a file.
 pub fn sha1_file(path: &Path) -> std::io::Result<String> {
-    let mut file = File::open(path)?;
+    let mut file = rustora_core::disk::open(path)?;
     let mut hasher = Sha1::new();
     let mut buffer = vec![0u8; 1 << 16];
     loop {
@@ -281,7 +282,7 @@ pub fn sha1_file(path: &Path) -> std::io::Result<String> {
 
 fn id_file_matches(path: &Path, id_file: &MiniYamlNode) -> std::io::Result<bool> {
     let file_path = resolve_case_insensitive(&path.join(&id_file.key));
-    if !file_path.is_file() {
+    if !rustora_core::disk::is_file(&file_path) {
         return Ok(false);
     }
     let expected = id_file.value.value.as_deref().unwrap_or_default();
@@ -290,9 +291,9 @@ fn id_file_matches(path: &Path, id_file: &MiniYamlNode) -> std::io::Result<bool>
     if offset.is_none() && length.is_none() {
         return Ok(sha1_file(&file_path)? == expected);
     }
-    let mut file = File::open(&file_path)?;
+    let mut file = rustora_core::disk::open(&file_path)?;
     let offset = offset.unwrap_or(0);
-    let length = length.unwrap_or_else(|| file.metadata().map_or(0, |m| m.len()).saturating_sub(offset));
+    let length = length.unwrap_or_else(|| rustora_core::disk::len(&file_path).unwrap_or(0).saturating_sub(offset));
     file.seek(SeekFrom::Start(offset))?;
     let mut data = Vec::new();
     file.take(length).read_to_end(&mut data)?;
@@ -375,10 +376,10 @@ fn steam_directories() -> Vec<PathBuf> {
     let mut seen = HashSet::default();
     let mut directories = Vec::new();
     for steam in candidates {
-        if !steam.is_dir() {
+        if !rustora_core::disk::is_dir(&steam) {
             continue;
         }
-        let libraries = fs::read_to_string(steam.join("steamapps/libraryfolders.vdf")).unwrap_or_default();
+        let libraries = rustora_core::disk::read_to_string(steam.join("steamapps/libraryfolders.vdf")).unwrap_or_default();
         let extra: Vec<PathBuf> = libraries
             .lines()
             .filter_map(parse_key_value)
@@ -397,7 +398,7 @@ fn steam_directories() -> Vec<PathBuf> {
 fn find_steam(source: &ModSource) -> Option<String> {
     let app_id = source.app_id.as_deref()?;
     for steam in steam_directories() {
-        let Ok(manifest) = fs::read_to_string(steam.join(format!("steamapps/appmanifest_{app_id}.acf"))) else {
+        let Ok(manifest) = rustora_core::disk::read_to_string(steam.join(format!("steamapps/appmanifest_{app_id}.acf"))) else {
             continue;
         };
         let pairs: Vec<(&str, &str)> = manifest.lines().filter_map(parse_key_value).collect();
@@ -421,11 +422,11 @@ fn disc_volumes() -> Vec<PathBuf> {
     if cfg!(windows) {
         volumes.extend(('A'..='Z').map(|c| PathBuf::from(format!("{c}:\\"))));
     } else if cfg!(target_os = "macos") {
-        if let Ok(entries) = fs::read_dir("/Volumes") {
-            volumes.extend(entries.flatten().map(|e| e.path()));
+        if let Ok(entries) = rustora_core::disk::read_dir("/Volumes") {
+            volumes.extend(entries);
         }
     } else {
-        let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+        let mounts = rustora_core::disk::read_to_string("/proc/mounts").unwrap_or_default();
         for line in mounts.lines() {
             let fields: Vec<&str> = line.split_whitespace().collect();
             if let [_, mount, kind, ..] = fields.as_slice()
@@ -446,7 +447,7 @@ fn disc_volumes() -> Vec<PathBuf> {
 fn find_disc(source: &ModSource) -> Option<String> {
     disc_volumes()
         .into_iter()
-        .find(|v| v.is_dir() && is_valid_source_path(v, source))
+        .find(|v| rustora_core::disk::is_dir(v) && is_valid_source_path(v, source))
         .map(|v| v.to_string_lossy().into_owned())
 }
 
@@ -521,7 +522,7 @@ impl InstallContext<'_> {
     /// The target path of a yaml entry, or None when the file exists already.
     fn prepare_target(&mut self, key: &str, register: bool) -> Result<Option<PathBuf>, String> {
         let target = PathBuf::from(self.platform.resolve_path(key));
-        if target.is_file() {
+        if rustora_core::disk::is_file(&target) {
             write_install_log(self.platform, &format!("Skipping installed file {}", target.display()));
             return Ok(None);
         }
@@ -529,7 +530,7 @@ impl InstallContext<'_> {
             self.extracted.push(target.to_string_lossy().into_owned());
         }
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            rustora_core::disk::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
         Ok(Some(target))
     }
@@ -552,7 +553,7 @@ fn copy_with_progress(
     if length < SHOW_PERCENTAGE_THRESHOLD {
         on_message(StatusMessage::new(plain_key).text("filename", name.clone()));
     }
-    let mut output = File::create(target).map_err(|e| format!("{}: {e}", target.display()))?;
+    let mut output = rustora_core::disk::create(target).map_err(|e| format!("{}: {e}", target.display()))?;
     let mut buffer = vec![0u8; 1 << 16];
     let mut copied = 0u64;
     while copied < length {
@@ -584,8 +585,8 @@ fn action_copy(yaml: &MiniYaml, ctx: &mut InstallContext) -> Result<(), String> 
         let Some(target) = ctx.prepare_target(&entry.key, false)? else {
             continue;
         };
-        let mut input = File::open(&source).map_err(|e| format!("{}: {e}", source.display()))?;
-        let length = input.metadata().map_err(|e| e.to_string())?.len();
+        let mut input = rustora_core::disk::open(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+        let length = rustora_core::disk::len(&source).map_err(|e| e.to_string())?;
         write_install_log(ctx.platform, &format!("Copying {} -> {}", source.display(), target.display()));
         ctx.extracted.push(target.to_string_lossy().into_owned());
         copy_with_progress(
@@ -605,7 +606,7 @@ fn action_delete(yaml: &MiniYaml, ctx: &mut InstallContext) -> Result<(), String
     if source.starts_with('^') {
         let path = ctx.platform.resolve_path(source);
         write_install_log(ctx.platform, &format!("Deleting {path}"));
-        fs::remove_file(&path).map_err(|e| format!("{path}: {e}"))?;
+        rustora_core::disk::remove_file(&path).map_err(|e| format!("{path}: {e}"))?;
     } else {
         write_install_log(
             ctx.platform,
@@ -617,7 +618,7 @@ fn action_delete(yaml: &MiniYaml, ctx: &mut InstallContext) -> Result<(), String
 
 fn action_extract_raw(yaml: &MiniYaml, ctx: &mut InstallContext) -> Result<(), String> {
     let source_path = ctx.source_path(yaml);
-    let mut source = File::open(&source_path).map_err(|e| format!("{}: {e}", source_path.display()))?;
+    let mut source = rustora_core::disk::open(&source_path).map_err(|e| format!("{}: {e}", source_path.display()))?;
     for entry in &yaml.nodes {
         let offset = value(&entry.value, "Offset").and_then(|v| v.parse::<u64>().ok());
         let length = value(&entry.value, "Length").and_then(|v| v.parse::<u64>().ok());
@@ -640,7 +641,7 @@ fn action_extract_raw(yaml: &MiniYaml, ctx: &mut InstallContext) -> Result<(), S
 
 fn action_extract_mix(yaml: &MiniYaml, ctx: &mut InstallContext) -> Result<(), String> {
     let source_path = ctx.source_path(yaml);
-    let data = fs::read(&source_path).map_err(|e| format!("{}: {e}", source_path.display()))?;
+    let data = rustora_core::disk::read(&source_path).map_err(|e| format!("{}: {e}", source_path.display()))?;
     let names: Vec<String> = yaml.nodes.iter().filter_map(|n| n.value.value.clone()).collect();
     let name = display_name(&source_path);
     let mix = MixFile::parse(data.into(), &name, &names).ok_or_else(|| format!("{}: not a mix file", source_path.display()))?;
@@ -668,7 +669,7 @@ fn action_extract_mix(yaml: &MiniYaml, ctx: &mut InstallContext) -> Result<(), S
 
 fn action_extract_zip(yaml: &MiniYaml, ctx: &mut InstallContext) -> Result<(), String> {
     let source_path = ctx.source_path(yaml);
-    let file = File::open(&source_path).map_err(|e| format!("{}: {e}", source_path.display()))?;
+    let file = rustora_core::disk::open(&source_path).map_err(|e| format!("{}: {e}", source_path.display()))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("{}: {e}", source_path.display()))?;
     for entry in &yaml.nodes {
         let Some(target) = ctx.prepare_target(&entry.key, false)? else {
@@ -676,7 +677,7 @@ fn action_extract_zip(yaml: &MiniYaml, ctx: &mut InstallContext) -> Result<(), S
         };
         let file = entry.value.value.as_deref().unwrap_or_default();
         let mut input = archive.by_name(file).map_err(|e| format!("{file}: {e}"))?;
-        let mut output = File::create(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+        let mut output = rustora_core::disk::create(&target).map_err(|e| format!("{}: {e}", target.display()))?;
         write_install_log(ctx.platform, &format!("Extracting {file} -> {}", target.display()));
         std::io::copy(&mut input, &mut output).map_err(|e| format!("{file}: {e}"))?;
         (ctx.on_message)(
@@ -697,16 +698,16 @@ fn action_extract_iscab(yaml: &MiniYaml, ctx: &mut InstallContext) -> Result<(),
     for entry in &volume_node.value.nodes {
         let volume: i32 = entry.key.parse().map_err(|_| format!("bad volume {}", entry.key))?;
         let path = resolve_case_insensitive(&ctx.path.join(entry.value.value.as_deref().unwrap_or_default()));
-        volumes.push((volume, File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?));
+        volumes.push((volume, std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?));
     }
-    let header = File::open(&source_path).map_err(|e| format!("{}: {e}", source_path.display()))?;
+    let header = std::fs::File::open(&source_path).map_err(|e| format!("{}: {e}", source_path.display()))?;
     let mut cab = InstallShieldCab::new(header, volumes.into_iter().collect())?;
     for entry in &extract_node.value.nodes {
         let Some(target) = ctx.prepare_target(&entry.key, true)? else {
             continue;
         };
         let name = display_name(&target);
-        let mut output = File::create(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+        let mut output = std::fs::File::create(&target).map_err(|e| format!("{}: {e}", target.display()))?;
         write_install_log(
             ctx.platform,
             &format!("Extracting {} -> {}", source_path.display(), target.display()),
@@ -796,7 +797,7 @@ pub fn package_tooltip(source: &ModSource, identifier: &str) -> Option<String> {
 pub fn delete_files(files: &[String], platform: &Platform) {
     for file in files {
         write_install_log(platform, &format!("Deleting {file}"));
-        if let Err(e) = fs::remove_file(file) {
+        if let Err(e) = rustora_core::disk::remove_file(file) {
             write_install_log(platform, &format!("Cannot delete {file}: {e}"));
         }
     }
@@ -806,7 +807,7 @@ pub fn delete_files(files: &[String], platform: &Platform) {
 pub fn extract_download(download: &ModDownload, archive: &Path, platform: &Platform, on_entry: &dyn Fn(&str)) -> Result<(), String> {
     let mut extracted = Vec::new();
     let result: Result<(), String> = (|| {
-        let file = File::open(archive).map_err(|e| e.to_string())?;
+        let file = rustora_core::disk::open(archive).map_err(|e| e.to_string())?;
         let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
         for (target, entry_name) in &download.extract {
             let Ok(mut entry) = zip.by_name(entry_name) else {
@@ -818,10 +819,10 @@ pub fn extract_download(download: &ModDownload, archive: &Path, platform: &Platf
             on_entry(entry_name);
             let target = platform.resolve_path(target);
             if let Some(parent) = Path::new(&target).parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+                rustora_core::disk::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
             }
             extracted.push(target.clone());
-            let mut output = File::create(&target).map_err(|e| format!("{target}: {e}"))?;
+            let mut output = rustora_core::disk::create(&target).map_err(|e| format!("{target}: {e}"))?;
             std::io::copy(&mut entry, &mut output).map_err(|e| format!("{target}: {e}"))?;
         }
         Ok(())
@@ -836,6 +837,7 @@ pub fn extract_download(download: &ModDownload, archive: &Path, platform: &Platf
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rustora-installer-{name}-{}", std::process::id()));

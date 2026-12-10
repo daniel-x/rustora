@@ -26,18 +26,18 @@ pub fn write(world: &Rc<World>, save: &Path) {
         let mut data = Vec::with_capacity(MAGIC.len() + state.len());
         data.extend_from_slice(MAGIC);
         data.extend_from_slice(&state);
-        std::fs::write(&path, data).map_err(|e| e.to_string())
+        rustora_core::disk::write(&path, data).map_err(|e| e.to_string())
     });
     if let Err(e) = written {
         log::info!("No state snapshot for {}: {e}", save.display());
-        let _ = std::fs::remove_file(&path);
+        let _ = rustora_core::disk::remove_file(&path);
     }
 }
 
 /// The save game in the snapshot of the game save `save`, if there is one in a format version this build reads that
 /// fits a game started with `lobby` whose saved orders end at net frame `last_orders_frame`.
 pub fn read(save: &Path, lobby: &Session, last_orders_frame: i32) -> Option<Vec<u8>> {
-    let data = std::fs::read(rustora_net::game_save::snapshot_path(save)).ok()?;
+    let data = rustora_core::disk::read(rustora_net::game_save::snapshot_path(save)).ok()?;
     let Some(state) = data.strip_prefix(MAGIC.as_slice()) else {
         log::info!("The state snapshot of {} has an unknown format", save.display());
         return None;

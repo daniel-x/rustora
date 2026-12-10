@@ -3,6 +3,7 @@
 
 //! Core types shared by all rustora crates.
 
+pub mod disk;
 pub mod expression;
 pub mod fieldloader;
 pub mod hash;

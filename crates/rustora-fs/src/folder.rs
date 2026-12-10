@@ -27,7 +27,7 @@ impl Folder {
     fn join(&self, filename: &str) -> PathBuf {
         if let Some(o) = &self.overlay {
             let p = o.join(filename);
-            if p.exists() {
+            if rustora_core::disk::exists(&p) {
                 return p;
             }
         }
@@ -62,10 +62,10 @@ impl Package for Folder {
         let mut files = Vec::new();
         let mut dirs = Vec::new();
         for dir in std::iter::once(&self.path).chain(self.overlay.as_ref()) {
-            if let Ok(rd) = std::fs::read_dir(dir) {
-                for e in rd.flatten() {
-                    let n = e.file_name().to_string_lossy().into_owned();
-                    let list = if e.path().is_dir() { &mut dirs } else { &mut files };
+            if let Ok(paths) = rustora_core::disk::read_dir(dir) {
+                for path in paths {
+                    let n = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let list = if rustora_core::disk::is_dir(&path) { &mut dirs } else { &mut files };
                     if !list.contains(&n) {
                         list.push(n);
                     }
@@ -79,26 +79,26 @@ impl Package for Folder {
 
     fn get(&self, filename: &str) -> Option<Vec<u8>> {
         let p = self.join(filename);
-        if !p.is_file() {
+        if !rustora_core::disk::is_file(&p) {
             return None;
         }
-        std::fs::read(p).ok()
+        rustora_core::disk::read(p).ok()
     }
 
     fn contains(&self, filename: &str) -> bool {
-        self.join(filename).is_file()
+        rustora_core::disk::is_file(self.join(filename))
     }
 
     /// A subfolder of the folder itself opens as such, so that the overlay only adds its files; a subfolder that
     /// only the overlay has opens from there.
     fn open_package(&self, filename: &str, fs: &FileSystem) -> Option<Arc<dyn Package>> {
         let own = self.path.join(filename);
-        if own.is_dir() {
+        if rustora_core::disk::is_dir(&own) {
             return Some(Arc::new(Folder::new(own)));
         }
         let resolved = fs.platform().resolve_path(&self.join(filename).to_string_lossy());
         let resolved_path = Path::new(&resolved);
-        if resolved_path.is_dir() {
+        if rustora_core::disk::is_dir(resolved_path) {
             return Some(Arc::new(Folder::new(resolved_path)));
         }
         if let Some(z) = ZipPackage::open_file(resolved_path) {

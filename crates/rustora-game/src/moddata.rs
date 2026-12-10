@@ -17,11 +17,10 @@ use crate::manifest::{Manifest, split_list};
 pub fn installed_mods(platform: &Platform) -> HashMap<String, Arc<dyn Package>> {
     let mut mods = HashMap::new();
     let dir = platform.engine_dir.join("mods");
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for e in rd.flatten() {
-            let path = e.path();
-            if path.join("mod.yaml").is_file() {
-                let id = e.file_name().to_string_lossy().into_owned();
+    if let Ok(paths) = rustora_core::disk::read_dir(&dir) {
+        for path in paths {
+            if rustora_core::disk::is_file(path.join("mod.yaml")) {
+                let id = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 mods.insert(id, Arc::new(Folder::new(path)) as Arc<dyn Package>);
             }
         }

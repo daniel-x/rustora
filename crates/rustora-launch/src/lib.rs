@@ -27,18 +27,15 @@ use rustora_game::moddata::ModData;
 /// `<support>/maps/<mod_id>/<version>`, like the `MapFolders` of the mod manifests.
 pub fn find_map(engine: &Path, support: &str, mod_id: &str, uid: &str) -> Option<Arc<dyn Package>> {
     let mut folders = vec![engine.join("mods").join(mod_id).join("maps")];
-    if let Ok(versions) = std::fs::read_dir(Path::new(support).join("maps").join(mod_id)) {
-        let mut versions: Vec<_> = versions.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-        versions.sort();
-        folders.extend(versions);
+    if let Ok(versions) = rustora_core::disk::read_dir_sorted(Path::new(support).join("maps").join(mod_id)) {
+        folders.extend(versions.into_iter().filter(|p| rustora_core::disk::is_dir(p)));
     }
     folders.iter().find_map(|f| find_map_in(f, uid))
 }
 
 fn find_map_in(folder: &Path, uid: &str) -> Option<Arc<dyn Package>> {
-    for e in std::fs::read_dir(folder).ok()?.flatten() {
-        let p = e.path();
-        let pkg: Arc<dyn Package> = if p.is_dir() {
+    for p in rustora_core::disk::read_dir(folder).ok()? {
+        let pkg: Arc<dyn Package> = if rustora_core::disk::is_dir(&p) {
             Arc::new(Folder::new(&p))
         } else {
             match ZipPackage::open_file(&p) {
@@ -97,7 +94,7 @@ pub struct LoadedGame {
 }
 
 pub fn load_game(engine: &Path, support: &str, replay_path: &str) -> LoadedGame {
-    let mut replay = Replay::parse(&std::fs::read(replay_path).expect("read replay")).expect("parse replay");
+    let mut replay = Replay::parse(&rustora_core::disk::read(replay_path).expect("read replay")).expect("parse replay");
     let lobby = replay.lobby_info.take().expect("lobby info");
     let uid = lobby.global_settings.map.clone().expect("map uid");
     let pkg = find_map(engine, support, &replay_mod_id(&replay), &uid).expect("map not found");
@@ -113,7 +110,7 @@ pub fn load_game(engine: &Path, support: &str, replay_path: &str) -> LoadedGame 
 /// Opens a map of the mod `mod_id` by its file or folder name, like `Launch.Map=ore-lord.oramap`.
 pub fn open_map(engine: &Path, mod_id: &str, name: &str) -> Option<Arc<dyn Package>> {
     let p = engine.join("mods").join(mod_id).join("maps").join(name);
-    if p.is_dir() {
+    if rustora_core::disk::is_dir(&p) {
         Some(Arc::new(Folder::new(&p)))
     } else {
         Some(Arc::new(ZipPackage::open_file(&p)?))
@@ -133,11 +130,10 @@ pub fn load_world(
 
 /// The maps of the folder of the mod `mod_id` with the `Shellmap` visibility, by file or folder name.
 pub fn shellmaps(engine: &Path, mod_id: &str) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(engine.join("mods").join(mod_id).join("maps"))
+    let mut names: Vec<String> = rustora_core::disk::read_dir(engine.join("mods").join(mod_id).join("maps"))
         .into_iter()
         .flatten()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned())
         .filter(|name| {
             open_map(engine, mod_id, name)
                 .and_then(|pkg| MapPackage::load(pkg).ok())

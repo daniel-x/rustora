@@ -3,7 +3,7 @@
 
 //! `.orarep` replay files: recorded packets followed by a metadata block.
 
-use std::fs::{File, OpenOptions};
+use rustora_core::disk::WriteFile;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -154,7 +154,7 @@ pub struct ReplayRecorder {
     directory: PathBuf,
     filename: String,
     pre_start_buffer: Option<Vec<u8>>,
-    file: Option<BufWriter<File>>,
+    file: Option<BufWriter<WriteFile>>,
     path: Option<PathBuf>,
     /// The game information that the world keeps up to date; the metadata block is written from it.
     pub metadata: Option<Arc<Mutex<GameInformation>>>,
@@ -183,7 +183,7 @@ impl ReplayRecorder {
     }
 
     fn start_saving_replay(&mut self, initial_content: &[u8]) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.directory)?;
+        rustora_core::disk::create_dir_all(&self.directory)?;
         let mut id = -1;
         let file = loop {
             let name = if id < 0 {
@@ -193,7 +193,7 @@ impl ReplayRecorder {
             };
             let path = self.directory.join(name);
             id += 1;
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
+            match rustora_core::disk::create_new(&path) {
                 Ok(f) => {
                     self.path = Some(path);
                     break f;

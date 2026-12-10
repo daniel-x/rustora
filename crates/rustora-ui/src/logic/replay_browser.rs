@@ -184,9 +184,8 @@ fn load_replays(dir: &Path, cancel: &AtomicBool) -> Option<Vec<ReplayMetadata>> 
     let mut files = Vec::new();
     let mut dirs = vec![dir.to_path_buf()];
     while let Some(d) = dirs.pop() {
-        for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
+        for path in rustora_core::disk::read_dir(&d).into_iter().flatten() {
+            if rustora_core::disk::is_dir(&path) {
                 dirs.push(path);
             } else if path.extension().is_some_and(|e| e == "orarep") {
                 files.push(path);
@@ -457,7 +456,7 @@ impl Browser {
     fn rename(&self, ui: &mut Ui, entry: &Rc<ReplayEntry>, new_name: &str) {
         let old = entry.meta.borrow().path.clone();
         let new = old.with_file_name(format!("{new_name}.orarep"));
-        match std::fs::rename(&old, &new) {
+        match rustora_core::disk::rename(&old, &new) {
             Ok(()) => {
                 entry.meta.borrow_mut().path = new;
                 set_item_title(ui, entry.item, new_name);
@@ -469,7 +468,7 @@ impl Browser {
     /// `DeleteReplay`.
     fn delete(self: &Rc<Self>, ui: &mut Ui, entry: &Rc<ReplayEntry>) {
         let path = entry.meta.borrow().path.clone();
-        if let Err(e) = std::fs::remove_file(&path) {
+        if let Err(e) = rustora_core::disk::remove_file(&path) {
             let text = message_with(
                 ui,
                 "notification-replay-deletion-failed",
@@ -555,7 +554,10 @@ impl Browser {
         let on_accept = Rc::new(move |ui: &mut Ui, name: String| b.rename(ui, &entry, &name));
         let original = initial.clone();
         let validator = Rc::new(move |name: &str| {
-            name != original && !name.trim().is_empty() && !name.chars().any(invalid_file_name_char) && !directory.join(name).exists()
+            name != original
+                && !name.trim().is_empty()
+                && !name.chars().any(invalid_file_name_char)
+                && !rustora_core::disk::exists(directory.join(name))
         });
         text_input_prompt(
             ui,
@@ -913,7 +915,7 @@ pub fn create(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<RefCell<dy
     }));
 
     let dir: PathBuf = services(ui).replay_dir.clone();
-    if dir.is_dir() {
+    if rustora_core::disk::is_dir(&dir) {
         let (sender, receiver) = std::sync::mpsc::channel();
         let cancel = browser.cancel_loading.clone();
         std::thread::spawn(move || {

@@ -34,7 +34,11 @@ impl Platform {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home_dir().join(".config"));
             let legacy = home_dir().join(".openra");
-            if legacy.is_dir() { legacy } else { xdg.join("openra") }
+            if rustora_core::disk::is_dir(&legacy) {
+                legacy
+            } else {
+                xdg.join("openra")
+            }
         }
     }
 
@@ -43,7 +47,7 @@ impl Platform {
     pub fn find_engine_dir() -> Option<PathBuf> {
         Self::engine_dir_candidates()
             .into_iter()
-            .find(|d| d.join("mods/ra/mod.yaml").is_file())
+            .find(|d| rustora_core::disk::is_file(d.join("mods/ra/mod.yaml")))
     }
 
     /// The directories [`Platform::find_engine_dir`] searches for the RA mod: the executable's directory,
@@ -56,9 +60,10 @@ impl Platform {
             .unwrap_or_default();
         let mut candidates = vec![bin.clone(), bin.join("../share/rustora"), bin.join("../Resources")];
         for ancestor in bin.ancestors().skip(1) {
-            let Ok(entries) = std::fs::read_dir(ancestor) else { continue };
-            let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-            dirs.sort();
+            let Ok(entries) = rustora_core::disk::read_dir_sorted(ancestor) else {
+                continue;
+            };
+            let dirs = entries.into_iter().filter(|p| rustora_core::disk::is_dir(p));
             candidates.extend(dirs);
         }
         candidates
@@ -68,7 +73,11 @@ impl Platform {
     /// else the default user support directory.
     pub fn user_support_dir(engine_dir: &Path) -> PathBuf {
         let local = engine_dir.join("Support");
-        if local.is_dir() { local } else { Self::default_support_dir() }
+        if rustora_core::disk::is_dir(&local) {
+            local
+        } else {
+            Self::default_support_dir()
+        }
     }
 
     /// Port of `Platform.ResolvePath`: expands the directory tokens, keeps everything else.

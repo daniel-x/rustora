@@ -18,7 +18,7 @@ pub fn save(ui: &Ui, support_dir: &Path, rgba: &[u8], width: u32, height: u32) {
     let filename = format!("{}-{}", service.mod_id, chrono::Utc::now().format("%Y-%m-%dT%H%M%S%3fZ"));
     let path = directory.join(format!("{filename}.png"));
     log::debug!("Taking screenshot {}", path.display());
-    if let Err(e) = std::fs::create_dir_all(&directory).and_then(|_| write_png(&path, rgba, width, height)) {
+    if let Err(e) = rustora_core::disk::create_dir_all(&directory).and_then(|_| write_png(&path, rgba, width, height)) {
         log::warn!("Cannot save screenshot {}: {e}", path.display());
         return;
     }
@@ -29,7 +29,7 @@ pub fn save(ui: &Ui, support_dir: &Path, rgba: &[u8], width: u32, height: u32) {
 }
 
 fn write_png(path: &Path, rgba: &[u8], width: u32, height: u32) -> std::io::Result<()> {
-    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let file = std::io::BufWriter::new(rustora_core::disk::create(path)?);
     let mut encoder = png::Encoder::new(file, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);

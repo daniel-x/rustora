@@ -39,10 +39,10 @@ impl ZipPackage {
     }
 
     pub fn open_file(path: &Path) -> Option<Self> {
-        if !path.is_file() {
+        if !rustora_core::disk::is_file(path) {
             return None;
         }
-        let data = std::fs::read(path).ok()?;
+        let data = rustora_core::disk::read(path).ok()?;
         Self::from_bytes(data, &path.to_string_lossy())
     }
 

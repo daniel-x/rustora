@@ -232,7 +232,7 @@ impl Bench {
 
 /// The user plus system time of the process in seconds, from `/proc/self/stat` in clock ticks of 1/100 s.
 fn process_cpu_seconds() -> Option<f64> {
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let stat = rustora_core::disk::read_to_string("/proc/self/stat").ok()?;
     let (_, rest) = stat.rsplit_once(')')?;
     let fields: Vec<&str> = rest.split_whitespace().collect();
     let user: f64 = fields.get(11)?.parse().ok()?;

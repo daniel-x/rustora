@@ -7,7 +7,7 @@ use rustora_core::hash::HashMap;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::time::UNIX_EPOCH;
+use web_time::UNIX_EPOCH;
 
 use rustora_client::map_cache::{MapClassification, MapPreview, MapStatus, MapVisibility};
 

@@ -271,7 +271,7 @@ pub struct ReplayMetadata {
 impl ReplayMetadata {
     /// `ReplayMetadata.Read`: `None` for a file without a readable metadata block.
     pub fn read(path: &std::path::Path) -> Option<ReplayMetadata> {
-        let data = std::fs::read(path).ok()?;
+        let data = rustora_core::disk::read(path).ok()?;
         let yaml = crate::replay::read_metadata(&data)?;
         let game_info = GameInformation::deserialize(&yaml, &path.to_string_lossy()).ok()?;
         Some(ReplayMetadata {

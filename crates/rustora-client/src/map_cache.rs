@@ -9,7 +9,7 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::SystemTime;
+use web_time::SystemTime;
 
 use rustora_core::fieldloader::{ArrayAware, Rectangle, get_value};
 use rustora_core::hash::IndexMap;
@@ -212,10 +212,10 @@ impl MapPreview {
     /// Port of `MapPreview.Delete`: only the `User` folder holds deletable maps.
     pub fn delete(&self) -> std::io::Result<()> {
         let path = std::path::Path::new(&self.package_name);
-        if path.is_dir() {
-            std::fs::remove_dir_all(path)
+        if rustora_core::disk::is_dir(path) {
+            rustora_core::disk::remove_dir_all(path)
         } else {
-            std::fs::remove_file(path)
+            rustora_core::disk::remove_file(path)
         }
     }
 }
@@ -287,9 +287,7 @@ fn preview_from_package(
         Vec::new()
     });
     let players = get("Players").map_or_else(Vec::new, |v| map_players(&v.nodes));
-    let modified_date = std::fs::metadata(&name)
-        .and_then(|m| m.modified())
-        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let modified_date = rustora_core::disk::modified(&name).unwrap_or(SystemTime::UNIX_EPOCH);
     Ok(MapPreview {
         uid,
         map_format,
@@ -355,8 +353,8 @@ impl MapCache {
         for name in manifest.map_folders.keys() {
             let resolved = fs.platform().resolve_path(name.strip_prefix('~').unwrap_or(name));
             if resolved.starts_with(&*fs.platform().support_dir.to_string_lossy())
-                && !std::path::Path::new(&resolved).is_file()
-                && let Err(e) = std::fs::create_dir_all(&resolved)
+                && !rustora_core::disk::is_file(std::path::Path::new(&resolved))
+                && let Err(e) = rustora_core::disk::create_dir_all(&resolved)
             {
                 log::warn!("Cannot create the map folder {resolved}: {e}");
             }
@@ -364,7 +362,10 @@ impl MapCache {
         for folder in map_folders(mod_data) {
             let class = MapClassification::parse(&folder.classification);
             let resolved = fs.platform().resolve_path(&folder.name);
-            if class == MapClassification::User && cache.user_folder.is_none() && std::path::Path::new(&resolved).is_dir() {
+            if class == MapClassification::User
+                && cache.user_folder.is_none()
+                && rustora_core::disk::is_dir(std::path::Path::new(&resolved))
+            {
                 cache.user_folder = Some((folder.package.clone(), resolved.clone().into()));
             }
             for (entry, package) in folder.map_packages(fs) {
@@ -424,7 +425,7 @@ impl MapCache {
             .file_name()
             .and_then(|f| f.to_str())
             .ok_or_else(|| GameError::Data(format!("invalid map file name {filename}")))?;
-        std::fs::write(path.join(filename), data).map_err(|e| GameError::Data(e.to_string()))?;
+        rustora_core::disk::write(path.join(filename), data).map_err(|e| GameError::Data(e.to_string()))?;
         log::debug!("Downloaded map to '{filename}'");
         let package: Arc<dyn Package> = Arc::new(
             rustora_fs::ZipPackage::open_file(&path.join(filename)).ok_or_else(|| GameError::Data(format!("cannot open {filename}")))?,

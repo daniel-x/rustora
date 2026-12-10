@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 blowfish = "0.10"
+rustora-core = { path = "../rustora-core" }
 crc32fast = "1"
 num-bigint = "0.5"
 base64 = "0.23"
