@@ -45,8 +45,8 @@ const SIGNATURE_BYTES: usize = 6 + 13 + HASH_FIELD.len() + 16;
 
 /// The milliseconds since the Unix epoch.
 pub fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
 }
 

@@ -3,7 +3,8 @@
 
 //! Port of `IInputHandler.cs` and `MultiTapDetection.cs`: mouse and keyboard events.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseEvent {

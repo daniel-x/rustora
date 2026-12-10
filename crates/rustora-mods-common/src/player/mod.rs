@@ -64,7 +64,7 @@ pub struct PlayerResources {
     pub spent: Cell<i32>,
     self_: ActorRef,
     #[persist(skip)]
-    last_notification_time: Cell<Option<std::time::Instant>>,
+    last_notification_time: Cell<Option<web_time::Instant>>,
 }
 
 register_traits!(PlayerResources: ISync);
@@ -140,7 +140,7 @@ impl PlayerResources {
         if self.get_cash_and_resources() < num {
             let interval = self.info.insufficient_funds_notification_interval as u128;
             if notify_low_funds && self.last_notification_time.get().is_none_or(|t| t.elapsed().as_millis() > interval) {
-                self.last_notification_time.set(Some(std::time::Instant::now()));
+                self.last_notification_time.set(Some(web_time::Instant::now()));
                 rustora_engine::sound::notify_owner(
                     &self.self_,
                     "Speech",

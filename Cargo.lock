@@ -2902,6 +2902,7 @@ dependencies = [
  "rustora-core",
  "rustora-engine",
  "rustora-formats",
+ "web-time",
 ]
 
 [[package]]
@@ -2910,6 +2911,7 @@ version = "0.1.16"
 dependencies = [
  "base64 0.23.1",
  "flate2",
+ "getrandom 0.2.17",
  "indexmap",
  "log",
  "rsa",
@@ -2919,6 +2921,7 @@ dependencies = [
  "rustora-game",
  "rustora-net",
  "sha1 0.11.0",
+ "web-time",
  "zip",
 ]
 
@@ -2958,6 +2961,7 @@ dependencies = [
  "rustora-net",
  "smallvec",
  "thiserror 2.0.21",
+ "web-time",
 ]
 
 [[package]]
@@ -3005,6 +3009,7 @@ dependencies = [
  "rustora-mods-common",
  "rustora-net",
  "rustora-scripting",
+ "web-time",
 ]
 
 [[package]]
@@ -3020,6 +3025,7 @@ dependencies = [
  "rustora-game",
  "rustora-net",
  "smallvec",
+ "web-time",
 ]
 
 [[package]]
@@ -3036,6 +3042,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "ureq",
+ "web-time",
  "webpki-roots",
  "wtransport",
  "zip",
@@ -3062,6 +3069,7 @@ dependencies = [
  "rustora-derive",
  "rustora-engine",
  "rustora-mods-common",
+ "web-time",
 ]
 
 [[package]]
@@ -3109,6 +3117,7 @@ dependencies = [
  "rustora-scripting",
  "swash",
  "unic-langid",
+ "web-time",
 ]
 
 [[package]]

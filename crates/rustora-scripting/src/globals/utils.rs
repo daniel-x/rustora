@@ -247,8 +247,8 @@ mod chrono_lite {
 
     /// The current UTC date and time. C# reads the local time; the values only feed cosmetic script choices.
     pub fn now() -> DateTime {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let secs = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
         let days = secs.div_euclid(86400);
         let rem = secs.rem_euclid(86400);

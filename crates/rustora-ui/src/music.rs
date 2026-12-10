@@ -236,8 +236,8 @@ impl MusicPlaylist {
 }
 
 fn sound_seed() -> i32 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .unwrap_or_default()
         .subsec_nanos() as i32
 }

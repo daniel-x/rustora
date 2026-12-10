@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+web-time = "1"
 rustora-core = { path = "../rustora-core" }
 rustora-engine = { path = "../rustora-engine" }
 log = "0.4"

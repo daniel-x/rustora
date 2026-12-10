@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+web-time = "1"
 rustora-core = { path = "../rustora-core" }
 rustora-derive = { path = "../rustora-derive" }
 rustora-fs = { path = "../rustora-fs" }
@@ -18,6 +19,9 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 flate2 = "1"
 base64 = "0.23"
 rsa = { version = "0.9", features = ["getrandom"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
 
 [lints]
 workspace = true

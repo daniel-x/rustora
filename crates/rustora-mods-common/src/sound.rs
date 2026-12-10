@@ -6,7 +6,7 @@
 use rustora_core::hash::HashSet;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Instant;
+use web_time::Instant;
 
 use crate::radar::{PingVisibility, add_radar_ping};
 use rustora_core::fieldloader::Color;

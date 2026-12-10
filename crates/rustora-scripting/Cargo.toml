@@ -6,13 +6,19 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+web-time = "1"
 rustora-core = { path = "../rustora-core" }
 rustora-derive = { path = "../rustora-derive" }
 rustora-engine = { path = "../rustora-engine" }
 rustora-mods-common = { path = "../rustora-mods-common" }
 indexmap = "2"
 log = "0.4"
-mlua = { version = "0.12", features = ["lua51", "vendored"] }
+mlua = { version = "0.12", features = ["lua51", "vendored"], optional = true }
+
+[features]
+## The Lua map scripts, which need C Lua; the browser build goes without.
+default = ["lua"]
+lua = ["dep:mlua"]
 
 [lints]
 workspace = true

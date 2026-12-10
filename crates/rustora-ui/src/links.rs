@@ -58,14 +58,22 @@ pub fn has_link(text: &str) -> bool {
 }
 
 /// Opens the address in the browser of the system.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn open(address: &str) {
     if let Err(e) = open::that_detached(address) {
         log::warn!("Cannot open {address}: {e}");
     }
 }
 
+/// Opens the address; not available yet in a browser build.
+#[cfg(target_arch = "wasm32")]
+pub fn open(address: &str) {
+    log::warn!("Cannot open {address}: not available in this build yet");
+}
+
 /// Opens the address in the browser of the system with the activation token of the window system, which lets the
 /// browser come to the front on X11 and Wayland.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn open_with_activation_token(address: &str, token: &str) {
     for mut command in open::commands(address) {
         command

@@ -5,7 +5,8 @@
 //! for the performance text. It measures only while enabled, as every measured call costs a clock read.
 
 use std::cell::{Cell, RefCell};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use rustora_core::hash::HashMap;
 

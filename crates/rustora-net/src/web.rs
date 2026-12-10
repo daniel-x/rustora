@@ -3,8 +3,11 @@
 
 //! HTTP access to the OpenRA web services (`WebServices`, `PlayerDatabase`).
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read, Write};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 /// `WebServices.ServerList`.
@@ -16,8 +19,10 @@ pub const MAP_REPOSITORY_URL: &str = "https://resource.openra.net/map/";
 /// `PlayerDatabase.Profile`.
 pub const PLAYER_PROFILE_URL: &str = "https://forum.openra.net/openra/info/";
 
+#[cfg(not(target_arch = "wasm32"))]
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+#[cfg(not(target_arch = "wasm32"))]
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
@@ -26,12 +31,14 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The response body of a GET request.
 pub fn get(url: &str) -> Result<String, String> {
     let mut response = agent().get(url).call().map_err(|e| format!("{url}: {e}"))?;
     response.body_mut().read_to_string().map_err(|e| format!("{url}: {e}"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The response body of a GET request with status 200, as bytes.
 pub fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
     let mut response = agent().get(url).call().map_err(|e| format!("{url}: {e}"))?;
@@ -41,6 +48,7 @@ pub fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
     response.body_mut().read_to_vec().map_err(|e| format!("{url}: {e}"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Streams the response body of a GET request to `output`. `on_progress` receives the bytes read so far and the total
 /// when the server sends it. Returns an error for a status other than 200 and when `cancelled` gets set. The time limit
 /// covers only the connection, because the transfer of a large file takes as long as it takes.
@@ -79,6 +87,7 @@ pub fn download(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The request of `MapPreview.Install`: the body of a GET request with the file name of its `Content-Disposition`
 /// header. `on_progress` receives the bytes read so far and the total when the server sends it.
 pub fn download_file(url: &str, on_progress: &dyn Fn(u64, Option<u64>)) -> Result<(Option<String>, Vec<u8>), DownloadError> {
@@ -111,6 +120,7 @@ pub fn download_file(url: &str, on_progress: &dyn Fn(u64, Option<u64>)) -> Resul
 }
 
 /// The `filename` parameter of a `Content-Disposition` header value.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn content_disposition_filename(value: &str) -> Option<String> {
     value.split(';').find_map(|part| {
         let (key, name) = part.trim().split_once('=')?;
@@ -127,11 +137,51 @@ pub enum DownloadError {
     Failed(String),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The response body of a POST request.
 pub fn post(url: &str, body: &str) -> Result<String, String> {
     let mut response = agent().post(url).send(body).map_err(|e| format!("{url}: {e}"))?;
     response.body_mut().read_to_string().map_err(|e| format!("{url}: {e}"))
 }
+
+/// The blocking requests are not available in a browser, which only fetches asynchronously. They fail there.
+#[cfg(target_arch = "wasm32")]
+mod unavailable {
+    use std::io::Write;
+    use std::sync::atomic::AtomicBool;
+
+    use super::DownloadError;
+
+    const UNAVAILABLE: &str = "no blocking HTTP requests in a browser";
+
+    pub fn get(url: &str) -> Result<String, String> {
+        Err(format!("{url}: {UNAVAILABLE}"))
+    }
+
+    pub fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
+        Err(format!("{url}: {UNAVAILABLE}"))
+    }
+
+    pub fn download(
+        url: &str,
+        _output: &mut dyn Write,
+        _cancelled: &AtomicBool,
+        _on_progress: &dyn Fn(u64, Option<u64>),
+    ) -> Result<(), DownloadError> {
+        Err(DownloadError::Failed(format!("{url}: {UNAVAILABLE}")))
+    }
+
+    pub fn download_file(url: &str, _on_progress: &dyn Fn(u64, Option<u64>)) -> Result<(Option<String>, Vec<u8>), DownloadError> {
+        Err(DownloadError::Failed(format!("{url}: {UNAVAILABLE}")))
+    }
+
+    pub fn post(url: &str, _body: &str) -> Result<String, String> {
+        Err(format!("{url}: {UNAVAILABLE}"))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use unavailable::*;
 
 #[cfg(test)]
 mod tests {

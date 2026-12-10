@@ -6,11 +6,9 @@
 //! chat of the client and the game advertisements of clients and servers use it.
 
 use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::net::TcpStream;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 pub const SERVER: &str = "irc.libera.chat";
 pub const PORT: u16 = 6697;
@@ -322,9 +320,22 @@ fn outgoing_text(text: &str) -> String {
     text[..end].to_string()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+#[cfg(target_arch = "wasm32")]
+type TlsStream = TcpStream;
 
+/// A browser has no TCP sockets, so it cannot reach the IRC server.
+#[cfg(target_arch = "wasm32")]
+fn open(_ipv4_only: bool) -> std::io::Result<TlsStream> {
+    Err(ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn open(ipv4_only: bool) -> std::io::Result<TlsStream> {
+    use std::net::ToSocketAddrs;
+    use std::sync::Arc;
+    use std::time::Duration;
     let address = (SERVER, PORT)
         .to_socket_addrs()?
         .find(|a| !ipv4_only || a.is_ipv4())
@@ -532,7 +543,7 @@ mod live_tests {
                     IrcEvent::Message { .. } | IrcEvent::Users { .. } => {}
                 }
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
         panic!("not joined");
     }
@@ -561,7 +572,7 @@ mod live_tests {
                     return;
                 }
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
         panic!("no message");
     }

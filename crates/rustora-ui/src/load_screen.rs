@@ -19,7 +19,7 @@ const MESSAGE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2
 pub struct LoadScreen {
     image: Option<String>,
     sheet: Option<Option<Sprite>>,
-    message: Option<(String, std::time::Instant)>,
+    message: Option<(String, web_time::Instant)>,
 }
 
 impl LoadScreen {
@@ -77,7 +77,7 @@ impl LoadScreen {
         }
         if self.message.as_ref().is_none_or(|(_, at)| at.elapsed() >= MESSAGE_INTERVAL) {
             let text = messages[crate::logic::cosmetic_random(messages.len())].to_string();
-            self.message = Some((text, std::time::Instant::now()));
+            self.message = Some((text, web_time::Instant::now()));
         }
         let text = self.message.as_ref().map_or("", |(t, _)| t.as_str());
         let (tw, th) = dc.measure("Bold", text);

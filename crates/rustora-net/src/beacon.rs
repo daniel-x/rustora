@@ -8,7 +8,8 @@
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 /// The UDP port beacons listen on.
 pub const DISCOVERY_PORT: u16 = 35891;
@@ -50,6 +51,13 @@ fn decode_response(beacon_type: &str, packet: &[u8]) -> Option<(u16, String)> {
     Some((port, data))
 }
 
+/// A browser has no UDP sockets, so it can neither probe nor answer on the local network.
+#[cfg(target_arch = "wasm32")]
+fn beacon_socket(_port: u16) -> std::io::Result<UdpSocket> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn beacon_socket(port: u16) -> std::io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;

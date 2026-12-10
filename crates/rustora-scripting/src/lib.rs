@@ -3,14 +3,27 @@
 
 //! Port of the Lua scripting of `OpenRA.Game/Scripting` and `OpenRA.Mods.Common/Scripting`.
 
+#[cfg(feature = "lua")]
 pub mod context;
+#[cfg(not(feature = "lua"))]
+#[path = "no_lua/context.rs"]
+pub mod context;
+#[cfg(feature = "lua")]
 pub mod globals;
+#[cfg(feature = "lua")]
 pub mod host;
 pub mod lua_script;
+#[cfg(feature = "lua")]
 pub mod members;
+#[cfg(feature = "lua")]
 pub mod properties;
 pub mod script_traits;
+#[cfg(feature = "lua")]
 pub mod triggers;
+#[cfg(not(feature = "lua"))]
+#[path = "no_lua/triggers.rs"]
+pub mod triggers;
+#[cfg(feature = "lua")]
 pub mod values;
 
 use rustora_engine::load_info;
@@ -23,7 +36,7 @@ pub fn register(r: &mut TraitRegistry) {
     r.register("ScriptLobbyDropdown", |n| load_info!(script_traits::ScriptLobbyDropdownInfo, n));
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "lua"))]
 mod tests {
     #[test]
     fn lua_version() {

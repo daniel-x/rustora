@@ -4,7 +4,8 @@
 //! Port of `VideoPlayerWidget.cs`. The video loads synchronously, also for `LoadAndPlayAsync`, and the window
 //! scale is 1.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use rustora_formats::audio::Pcm;
 use rustora_formats::vqa::{VqaVideo, is_vqa};

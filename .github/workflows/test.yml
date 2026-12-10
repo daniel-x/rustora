@@ -22,3 +22,17 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  # The crates of the browser client compile for wasm32, without Lua.
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: >-
+          cargo clippy --target wasm32-unknown-unknown --no-default-features
+          -p rustora-launch -p rustora-ui -p rustora-render -p rustora-audio -- -D warnings

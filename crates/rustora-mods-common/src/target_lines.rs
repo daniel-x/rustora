@@ -6,7 +6,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::OnceLock;
-use std::time::Instant;
+use web_time::Instant;
 
 use rustora_core::world_types::WPos;
 use rustora_derive::FieldLoad;

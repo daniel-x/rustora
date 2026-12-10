@@ -18,6 +18,10 @@ pub mod order;
 pub mod session;
 pub mod stream;
 pub mod web;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod webtransport;
+#[cfg(target_arch = "wasm32")]
+#[path = "webtransport_web.rs"]
 pub mod webtransport;
 
 #[derive(Debug, thiserror::Error)]

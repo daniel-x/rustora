@@ -431,7 +431,7 @@ pub struct PowerManagerInfo {
 pub struct PowerManager {
     self_: ActorRef,
     #[persist(skip)]
-    last_power_advice: Cell<Option<std::time::Instant>>,
+    last_power_advice: Cell<Option<web_time::Instant>>,
     dev_mode: Rc<DeveloperMode>,
     power_drain: RefCell<NetMap<u32, i32>>,
     power_provided: Cell<i32>,
@@ -596,7 +596,7 @@ impl PowerManager {
                 info.speech_notification.as_deref(),
                 info.text_notification.as_deref(),
             );
-            self.last_power_advice.set(Some(std::time::Instant::now()));
+            self.last_power_advice.set(Some(web_time::Instant::now()));
         }
     }
 

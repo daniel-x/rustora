@@ -6,19 +6,22 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+web-time = "1"
 rustora-core = { path = "../rustora-core" }
 rustora-derive = { path = "../rustora-derive" }
 indexmap = "2"
 thiserror = "2"
+sha1 = "0.11"
+log = "0.4"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 socket2 = "0.5"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"
-sha1 = "0.11"
 wtransport = { version = "0.7.2", features = ["quinn"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "sync", "time"] }
-log = "0.4"
-zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [lints]
 workspace = true

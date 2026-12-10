@@ -8,7 +8,7 @@ use rustora_core::hash::HashMap;
 use std::any::Any;
 use std::cell::{RefCell, RefMut};
 use std::rc::Rc;
-use std::time::Instant;
+use web_time::Instant;
 
 use rustora_core::expression::IntegerExpression;
 

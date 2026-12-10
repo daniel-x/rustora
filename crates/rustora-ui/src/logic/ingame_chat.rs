@@ -6,7 +6,7 @@
 use rustora_core::hash::HashMap;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Instant;
+use web_time::Instant;
 
 use rustora_core::miniyaml::MiniYamlNode;
 use rustora_engine::player::WinState;

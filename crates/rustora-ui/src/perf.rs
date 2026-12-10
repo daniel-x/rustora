@@ -5,7 +5,7 @@
 //! graph and text.
 
 use std::cell::{Cell, RefCell};
-use std::time::Instant;
+use web_time::Instant;
 
 use rustora_core::fieldloader::Color;
 
