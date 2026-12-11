@@ -11,8 +11,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use web_time::Instant;
 
-use rustora_server::mod_info::ServerMod;
-use rustora_server::server::{LocalConnector, Server, ServerSettings};
+use rustora_server_core::mod_info::ServerMod;
+use rustora_server_core::server::{LocalConnector, Server, ServerSettings};
 
 #[derive(Default)]
 struct StartState {

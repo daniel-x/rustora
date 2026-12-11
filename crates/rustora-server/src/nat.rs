@@ -5,7 +5,8 @@
 //! NAT-PMP devices, which the C# Mono.Nat library also supports, are not handled.
 
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use igd_next::{Gateway, PortMappingProtocol, SearchOptions, search_gateway};
 

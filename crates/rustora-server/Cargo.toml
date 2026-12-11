@@ -8,21 +8,21 @@ license.workspace = true
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 ctrlc = { version = "3.5", features = ["termination"] }
-log = "0.4"
-base64 = "0.23"
 igd-next = "0.18"
-indexmap = "2"
-rsa = "0.9"
+log = "0.4"
 rustora-core = { path = "../rustora-core" }
-rustora-derive = { path = "../rustora-derive" }
 rustora-fs = { path = "../rustora-fs" }
 rustora-game = { path = "../rustora-game" }
 rustora-net = { path = "../rustora-net" }
+rustora-server-core = { path = "../rustora-server-core" }
 sha1 = { version = "0.10", features = ["oid"] }
 socket2 = "0.5"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+web-time = "1"
 
 [dev-dependencies]
+base64 = "0.23"
+rsa = "0.9"
 rand = "0.8"
 rustora-client = { path = "../rustora-client" }
 

@@ -4,7 +4,7 @@
 //! Measures how far clients lag behind each other and computes their tick scales (`Server/OrderBuffer.cs`).
 
 use std::collections::VecDeque;
-use std::time::Instant;
+use web_time::Instant;
 
 use rustora_core::hash::IndexMap;
 

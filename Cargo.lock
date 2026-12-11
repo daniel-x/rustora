@@ -2898,7 +2898,7 @@ dependencies = [
  "rustora-net",
  "rustora-render",
  "rustora-scripting",
- "rustora-server",
+ "rustora-server-core",
  "rustora-ui",
  "wasm-bindgen-futures",
  "web-time",
@@ -3117,6 +3117,28 @@ dependencies = [
  "chrono",
  "ctrlc",
  "igd-next",
+ "log",
+ "rand 0.8.8",
+ "rsa",
+ "rustora-client",
+ "rustora-core",
+ "rustora-fs",
+ "rustora-game",
+ "rustora-net",
+ "rustora-server-core",
+ "sha1 0.10.7",
+ "socket2 0.5.10",
+ "ureq",
+ "web-time",
+]
+
+[[package]]
+name = "rustora-server-core"
+version = "0.1.16"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "getrandom 0.2.17",
  "indexmap",
  "log",
  "rand 0.8.8",
@@ -3128,8 +3150,7 @@ dependencies = [
  "rustora-game",
  "rustora-net",
  "sha1 0.10.7",
- "socket2 0.5.10",
- "ureq",
+ "web-time",
 ]
 
 [[package]]

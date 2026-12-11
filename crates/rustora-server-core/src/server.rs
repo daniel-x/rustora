@@ -5,14 +5,12 @@
 //! Not ported yet: replay recording, which C# independent (dedicated) servers do not enable by default.
 
 use rustora_core::hash::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::time::Duration;
+use web_time::{Instant, SystemTime};
 
 use base64::Engine;
 use rustora_core::fieldloader::Color;
@@ -23,24 +21,19 @@ use rustora_game::players::{make_slot, sync_client_to_player_reference};
 use rustora_net::binary::Reader;
 use rustora_net::extensions;
 use rustora_net::game_save::{GameSave, sanitized_file_name, saves_dir};
+use rustora_net::game_server::{GameClient, GameServer};
 use rustora_net::handshake::{HANDSHAKE_PROTOCOL, HandshakeRequest, HandshakeResponse, ORDERS_PROTOCOL};
 use rustora_net::lobby_setup::InitialLobby;
 use rustora_net::order::{Packet, RawOrder, SYNC_HASH_ORDER_LENGTH, order_type};
 use rustora_net::session::{Client, ClientState, ConnectionQuality, Global, Session};
 use rustora_net::stream::{ByteStream, PipeEnd, pipe};
-use rustora_net::webtransport::{self, ServerEndpoint, SessionHandler};
 
-use crate::asset_proxy::AssetProxy;
 use crate::auth::{PlayerProfile, check_profile};
 use crate::connection::{ClientOrigin, Connection, Event, run_time};
 use crate::datagrams::DatagramState;
 use crate::forensics::{Forensics, MAX_CAPTURE_BYTES, frame_bytes, log_malformed, save_capture};
-use crate::map_files;
-use crate::master_server::MasterServerPinger;
 use crate::mod_info::{MAP_STATUS_UNSAFE_CUSTOM_RULES, MapInfo, ServerMod};
-use crate::nat::PortForward;
 use crate::order_buffer::OrderBuffer;
-use crate::relay::Relay;
 use crate::vote_kick::VoteKickTracker;
 use rustora_net::geoip::{self, GeoIp};
 
@@ -319,170 +312,28 @@ fn random_guid(random: &mut MersenneTwister) -> String {
     format!("{}-{}-{}-{}-{}", hex(0..4), hex(4..6), hex(6..8), hex(8..10), hex(10..16))
 }
 
-fn open_listener(address: SocketAddr) -> std::io::Result<TcpListener> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let socket = Socket::new(Domain::for_address(address), Type::STREAM, Some(Protocol::TCP))?;
-    if address.is_ipv6() {
-        socket.set_only_v6(true)?;
-    }
-    #[cfg(unix)]
-    socket.set_reuse_address(true)?;
-    socket.bind(&address.into())?;
-    socket.listen(128)?;
-    socket.set_nonblocking(true)?;
-    Ok(socket.into())
+/// The lookup of a player profile that a Server object needs to authenticate a client. The server process fetches
+/// `url`, checks the answer with [`ProfileLookup::check`] and sends [`Event::Authenticated`].
+pub struct ProfileLookup {
+    pub player_index: i32,
+    pub url: String,
+    token: String,
+    signature: String,
 }
 
-/// Opens a listener on `port` for each of `addresses`. Port 0 lets the system choose a free port for the first
-/// address; the others use the same port, and a conflict there starts over with a new port. Returns the listeners and
-/// their port.
-fn open_listeners(addresses: &[IpAddr], port: u16, last_error: &mut Option<std::io::Error>) -> (Vec<TcpListener>, u16) {
-    const ATTEMPTS_FOR_A_FREE_PORT: usize = 16;
-    let attempts = if port == 0 { ATTEMPTS_FOR_A_FREE_PORT } else { 1 };
-    let mut result = (Vec::new(), port);
-    for _ in 0..attempts {
-        let mut listeners = Vec::new();
-        let mut chosen = port;
-        let mut conflict = false;
-        for &ip in addresses {
-            let address = SocketAddr::new(ip, chosen);
-            match open_listener(address) {
-                Ok(l) => {
-                    if chosen == 0 {
-                        chosen = l.local_addr().map_or(0, |a| a.port());
-                    }
-                    listeners.push(l);
-                }
-                Err(e) => {
-                    log::info!(target: "server", "Failed to listen on {address}: {e}");
-                    conflict |= port == 0 && !listeners.is_empty() && e.kind() == std::io::ErrorKind::AddrInUse;
-                    *last_error = Some(e);
-                }
-            }
-        }
-        result = (listeners, chosen);
-        if !conflict {
-            break;
-        }
-    }
-    result
-}
-
-fn listen_loop(listener: TcpListener, events: Sender<Event>, accepting: Arc<AtomicBool>) {
-    while accepting.load(Ordering::Relaxed) {
-        match listener.accept() {
-            Ok((stream, end_point)) => {
-                if stream.set_nonblocking(false).and_then(|()| stream.set_nodelay(true)).is_ok() {
-                    let _ = events.send(Event::Connect(Box::new(stream), ClientOrigin::Network(end_point)));
-                }
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(50)),
-        }
+impl ProfileLookup {
+    /// The profile in the answer `yaml` to the lookup, if the client signed its token with the profile's key.
+    pub fn check(&self, yaml: &str) -> Result<PlayerProfile, String> {
+        check_profile(yaml, &self.token, &self.signature)
     }
 }
 
-/// Hands the sessions and datagrams of the WebTransport endpoint to the server thread as events.
-struct WebTransportEvents {
-    events: Sender<Event>,
-    /// The server's start, for the arrival time of datagrams.
-    start: Instant,
-    asset_proxy: bool,
-    relay: Option<&'static Relay>,
-}
-
-impl SessionHandler for WebTransportEvents {
-    fn session(&self, id: u64, session: webtransport::Session) {
-        let _ = self.events.send(Event::WebTransport(id, session));
-    }
-
-    fn datagram(&self, id: u64, data: Vec<u8>) {
-        let received_ms = run_time(self.start);
-        let _ = self.events.send(Event::Datagram {
-            session: id,
-            data,
-            received_ms,
-        });
-    }
-
-    fn serves_assets(&self) -> bool {
-        true
-    }
-
-    fn asset_request(&self, remote: SocketAddr, request: String, response: webtransport::AssetResponse) {
-        if rustora_net::assets::map_download_uid(&request).is_some() || rustora_net::assets::map_query_uids(&request).is_some() {
-            let _ = self.events.send(Event::MapRequest {
-                remote,
-                url: request,
-                response,
-            });
-        } else if self.asset_proxy {
-            AssetProxy::shared().handle(remote, request, response);
-        } else {
-            map_files::deny(response);
-        }
-    }
-
-    fn open_relay(&self, remote: SocketAddr, target: &str) -> Result<Box<dyn ByteStream>, webtransport::RelayRefusal> {
-        self.relay.ok_or(webtransport::RelayRefusal::Denied)?.open(remote, target)
-    }
-
-    fn relay(&self, session: webtransport::RelaySession) {
-        let remote = session.remote;
-        if let Err(e) = std::thread::Builder::new()
-            .name("Relay".into())
-            .spawn(move || crate::relay::serve(session))
-        {
-            log::warn!(target: "server", "Relay session from {remote} failed: {e}");
-        }
-    }
-}
-
-/// Opens the WebTransport endpoint on the UDP port with the number of the TCP port, or hands the sessions of the
-/// endpoint `previous` of the last Server object to this one. A server without an endpoint still serves TCP clients.
-fn start_web_transport(
-    settings: &ServerSettings,
-    game_mod: &ServerMod,
-    events: Sender<Event>,
-    start: Instant,
-    previous: Option<ServerEndpoint>,
-) -> Option<ServerEndpoint> {
-    let manifest = &game_mod.data.manifest;
-    let version = &manifest.metadata.version;
-    let relay = settings.relay.then(|| {
-        Relay::shared(&rustora_net::game_server::server_list_url(
-            rustora_net::web::SERVER_LIST_URL,
-            version,
-            &manifest.id,
-            version,
-        ))
-    });
-    let handler = Arc::new(WebTransportEvents {
-        events,
-        start,
-        asset_proxy: settings.asset_proxy,
-        relay,
-    });
-    if let Some(endpoint) = previous {
-        endpoint.set_handler(handler);
-        return Some(endpoint);
-    }
-    let certificate = match &settings.web_transport_certificate {
-        Some((certificate, key)) => webtransport::Certificate::Files {
-            certificate: certificate.clone(),
-            key: key.clone(),
-        },
-        None => webtransport::Certificate::SelfSigned,
-    };
-    match ServerEndpoint::start(settings.listen_port, certificate, handler) {
-        Ok(endpoint) => {
-            log::info!(target: "server", "WebTransport on UDP port {}", settings.listen_port);
-            Some(endpoint)
-        }
-        Err(e) => {
-            log::warn!(target: "server", "No WebTransport on UDP port {}: {e}", settings.listen_port);
-            None
-        }
-    }
+/// The WebTransport session that the server process offers in the `HandshakeRequest` to TCP clients: its UDP port and
+/// the hash of a self-signed certificate, `None` for one that a certificate authority signed.
+#[derive(Clone, Debug)]
+pub struct WebTransportOffer {
+    pub port: u16,
+    pub certificate_hash: Option<String>,
 }
 
 /// Connects a client in the same process to a server through an in-memory pipe.
@@ -542,11 +393,14 @@ pub struct Server {
     /// `MapPool`: the maps an independent server offers. Other servers offer every map.
     pub map_pool: Option<IndexSet<String>>,
     pub vote_kick: VoteKickTracker,
-    pub(crate) master_server: MasterServerPinger,
     pending_authentication: HashMap<i32, Client>,
-    port_forward: Option<PortForward>,
-    /// The WebTransport endpoint of a multiplayer server, if it could open its port.
-    web_transport: Option<ServerEndpoint>,
+    /// The profile lookups that the server process runs, see [`ProfileLookup`]. Without one, nobody authenticates.
+    pub profile_lookups: Vec<ProfileLookup>,
+    /// The WebTransport offer of the server process to its TCP clients, see [`WebTransportOffer`].
+    pub web_transport_offer: Option<WebTransportOffer>,
+    /// When the lobby or the state of the game changed last, in [`Server::run_time`] milliseconds, for the
+    /// advertisements of the server process (`LobbyInfoSynced` and `GameStarted` of `MasterServerPinger`).
+    pub lobby_changed_at: u64,
     world_players: Vec<Option<WorldPlayer>>,
     sync_for_frame: HashMap<i32, Vec<u8>>,
     last_defeat_state_frame: i32,
@@ -560,8 +414,6 @@ pub struct Server {
     next_player_index: i32,
     events_tx: Sender<Event>,
     events_rx: Receiver<Event>,
-    accepting: Arc<AtomicBool>,
-    listener_threads: Vec<JoinHandle<()>>,
     ping_updated: Instant,
     last_ping: u64,
     is_initial_ping: bool,
@@ -593,36 +445,12 @@ fn is_forwardable(from: i32, frame: i32, data: &[u8]) -> bool {
 }
 
 impl Server {
-    /// Opens the listeners and selects the initial map, like the constructor and `LobbyCommands.ServerStarted`.
-    pub fn new(settings: ServerSettings, game_mod: ServerMod) -> Result<Server, String> {
-        Server::with_web_transport(settings, game_mod, None)
-    }
-
-    /// A server that takes over the WebTransport endpoint `web_transport` of the last Server object of an independent
-    /// server, see [`Server::take_web_transport`], so that its relay sessions and asset downloads keep running.
-    pub fn with_web_transport(
-        mut settings: ServerSettings,
-        mut game_mod: ServerMod,
-        web_transport: Option<ServerEndpoint>,
-    ) -> Result<Server, String> {
+    /// Selects the initial map, like the constructor and `LobbyCommands.ServerStarted`. Clients connect through
+    /// [`Server::local_connector`]; the server process adds its listeners, see `settings.listen_port`.
+    pub fn new(mut settings: ServerSettings, mut game_mod: ServerMod) -> Result<Server, String> {
         let (events_tx, events_rx) = channel();
-        let accepting = Arc::new(AtomicBool::new(true));
-        let mut listener_threads = Vec::new();
-        let mut last_error = None;
         let independent = settings.server_type == ServerType::Independent;
         let is_multiplayer = settings.server_type != ServerType::SinglePlayer;
-        if is_multiplayer {
-            let addresses = [IpAddr::V6(Ipv6Addr::UNSPECIFIED), IpAddr::V4(Ipv4Addr::UNSPECIFIED)];
-            let (listeners, port) = open_listeners(&addresses, settings.listen_port, &mut last_error);
-            settings.listen_port = port;
-            for l in listeners {
-                let (tx, flag) = (events_tx.clone(), accepting.clone());
-                listener_threads.push(std::thread::spawn(move || listen_loop(l, tx, flag)));
-            }
-            if listener_threads.is_empty() {
-                return Err(last_error.map_or_else(|| "no listeners".to_string(), |e| e.to_string()));
-            }
-        }
 
         let clock = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -680,18 +508,7 @@ impl Server {
             ..Default::default()
         };
         map.load_map_settings(&mut lobby);
-        let master_server = MasterServerPinger::start(&mut random, is_multiplayer);
         let start = Instant::now();
-        let web_transport = (is_multiplayer && settings.enable_web_transport)
-            .then(|| start_web_transport(&settings, &game_mod, events_tx.clone(), start, web_transport))
-            .flatten();
-        let port_forward = if settings.discover_nat_devices && is_multiplayer {
-            PortForward::try_forward(settings.listen_port, settings.nat_port_mapping_lifetime, web_transport.is_some())
-                .inspect_err(|e| log::info!(target: "nat", "Port forwarding failed: {e}"))
-                .ok()
-        } else {
-            None
-        };
         let geoip = (is_multiplayer && settings.enable_geoip)
             .then(|| GeoIp::load(&game_mod.data.platform.engine_dir.join(geoip::DATABASE_FILE)))
             .flatten();
@@ -712,10 +529,10 @@ impl Server {
             auto_ban_ips_by_nickname: Vec::new(),
             map_pool,
             vote_kick: VoteKickTracker::default(),
-            master_server,
             pending_authentication: HashMap::default(),
-            port_forward,
-            web_transport,
+            profile_lookups: Vec::new(),
+            web_transport_offer: None,
+            lobby_changed_at: 0,
             world_players: Vec::new(),
             sync_for_frame: HashMap::default(),
             last_defeat_state_frame: 0,
@@ -727,8 +544,6 @@ impl Server {
             next_player_index: 0,
             events_tx,
             events_rx,
-            accepting,
-            listener_threads,
             ping_updated: Instant::now(),
             last_ping: 0,
             is_initial_ping: true,
@@ -744,60 +559,114 @@ impl Server {
         })
     }
 
-    /// Processes events until the game has started and all clients have left.
+    /// Processes events until the game has started and all clients have left, then closes the connections.
     pub fn run(&mut self) {
-        if self.settings.advertise_online {
-            self.forensics
-                .look_up_master_server(run_time(self.start), &self.settings.server_advertise_url);
-        }
-        while self.state != ServerState::ShuttingDown {
-            let timeout = self.time_to_flush_datagrams().min(self.time_to_latency_sync());
-            if let Ok(e) = self.events_rx.recv_timeout(timeout) {
+        while self.step(self.time_to_work()) {}
+        self.close();
+    }
+
+    /// How long the server may wait for events before it has work of its own, at most a second.
+    pub fn time_to_work(&self) -> Duration {
+        self.time_to_flush_datagrams().min(self.time_to_latency_sync())
+    }
+
+    /// Waits up to `timeout` for events, handles them and does the work that is due. Without a timeout it handles
+    /// only the events that are there, for a host that calls it in its own loop, like the browser. Returns false once
+    /// the server shuts down.
+    pub fn step(&mut self, timeout: Duration) -> bool {
+        let first = if timeout.is_zero() {
+            self.events_rx.try_recv().map_err(|e| e == TryRecvError::Disconnected)
+        } else {
+            self.events_rx.recv_timeout(timeout).map_err(|_| false)
+        };
+        if let Ok(e) = first {
+            self.handle_event(e);
+            let more: Vec<Event> = self.events_rx.try_iter().take(EVENT_BATCH).collect();
+            for e in more {
                 self.handle_event(e);
-                let more: Vec<Event> = self.events_rx.try_iter().take(EVENT_BATCH).collect();
-                for e in more {
-                    self.handle_event(e);
-                }
-            }
-            self.flush_datagrams();
-            self.pinger_tick();
-            self.idle_tick();
-            self.vote_kick_tick();
-            self.master_server_tick();
-            self.irc_tick();
-            if let Some(forward) = &mut self.port_forward {
-                forward.renew_if_due();
-            }
-            self.lag_report_tick();
-            self.latency_sync_tick();
-            if self.state == ServerState::GameStarted {
-                self.send_tick_scales();
-                if self.conns.is_empty() {
-                    log::info!(target: "server", "No one is playing, shutting down...");
-                    self.state = ServerState::ShuttingDown;
-                }
             }
         }
-        self.master_server_shutdown();
-        if let Some(Err(e)) = self.port_forward.take().map(|p| p.remove()) {
-            log::info!(target: "nat", "Port removal failed: {e}");
+        self.poll_connections();
+        self.flush_datagrams();
+        self.pinger_tick();
+        self.idle_tick();
+        self.vote_kick_tick();
+        self.lag_report_tick();
+        self.latency_sync_tick();
+        if self.state == ServerState::GameStarted {
+            self.send_tick_scales();
+            if self.conns.is_empty() {
+                log::info!(target: "server", "No one is playing, shutting down...");
+                self.state = ServerState::ShuttingDown;
+            }
         }
-        self.accepting.store(false, Ordering::Relaxed);
-        for t in self.listener_threads.drain(..) {
-            let _ = t.join();
-        }
+        self.state != ServerState::ShuttingDown
+    }
+
+    /// Closes the connections after [`Server::step`] returned false.
+    pub fn close(&mut self) {
         for c in &mut self.conns {
             c.dispose();
         }
         self.conns.clear();
-        if self.settings.server_type != ServerType::Independent {
-            self.web_transport = None;
+    }
+
+    /// Reads what the clients sent, for connections without threads of their own.
+    fn poll_connections(&mut self) {
+        let start = self.start;
+        for c in &mut self.conns {
+            c.poll(start);
         }
     }
 
-    /// The WebTransport endpoint of an independent server after [`Server::run`], for the next Server object.
-    pub fn take_web_transport(&mut self) -> Option<ServerEndpoint> {
-        self.web_transport.take()
+    /// `GameServer(Server)`: the game as the master server, the LAN and IRC list it.
+    pub fn game_server(&self) -> GameServer {
+        let manifest = &self.game_mod.data.manifest;
+        let lobby = &self.lobby;
+        let open_slots = lobby.slots.values().filter(|s| !s.closed).count() as i32;
+        let bots = lobby.clients.iter().filter(|c| c.is_bot()).count() as i32;
+        let mut clients: Vec<GameClient> = lobby.clients.iter().map(GameClient::from_client).collect();
+        if self.dummy_present() {
+            clients.push(GameClient::from_client(&self.dummy_client(0, lobby)));
+        }
+        let state = match self.state {
+            ServerState::WaitingPlayers => 1,
+            ServerState::GameStarted => 2,
+            ServerState::ShuttingDown => 3,
+        };
+        GameServer {
+            name: Some(self.settings.name.clone()),
+            address: Some(format!("0.0.0.0:{}", self.settings.listen_port)),
+            state,
+            max_players: open_slots - bots,
+            map: Some(self.map.uid.clone()),
+            mod_id: Some(manifest.id.clone()),
+            version: Some(manifest.metadata.version.clone()),
+            mod_title: Some(self.game_mod.message(&manifest.metadata.title)),
+            mod_website: Some(manifest.metadata.website.clone()),
+            mod_icon32: Some(manifest.metadata.web_icon32.clone()),
+            protected: !self.settings.password.is_empty(),
+            authentication: self.authentication_required(),
+            clients,
+            disabled_spawn_points: lobby.disabled_spawn_points.iter().copied().collect(),
+            ..Default::default()
+        }
+    }
+
+    /// When the server started, the zero of [`Server::run_time`].
+    pub fn start_time(&self) -> Instant {
+        self.start
+    }
+
+    /// Looks up the addresses of the master server for the flood checks of the forensics.
+    pub fn look_up_master_server(&mut self) {
+        let now = run_time(self.start);
+        self.forensics.look_up_master_server(now, &self.settings.server_advertise_url);
+    }
+
+    /// Records a change of the lobby or the game state for the advertisements.
+    fn lobby_changed(&mut self) {
+        self.lobby_changed_at = self.run_time();
     }
 
     /// The last frame for which all clients have sent their orders. A WebTransport client gets a batch when it grows.
@@ -841,19 +710,7 @@ impl Server {
     fn handle_event(&mut self, event: Event) {
         match event {
             Event::Connect(socket, origin) => self.accept_connection(socket, origin, None),
-            Event::WebTransport(session, s) => {
-                let datagrams = DatagramState::new(session, s.datagrams);
-                self.accept_connection(Box::new(s.stream), ClientOrigin::Network(s.remote), Some(datagrams));
-            }
-            Event::MapRequest { remote, url, response } => {
-                let answer = match rustora_net::assets::map_query_uids(&url) {
-                    Some(uids) => self.game_mod.map_details(&uids).map(map_files::Answer::Details),
-                    None => rustora_net::assets::map_download_uid(&url)
-                        .and_then(|uid| self.game_mod.map_file(uid))
-                        .map(map_files::Answer::File),
-                };
-                map_files::serve(remote, url, answer, self.settings.asset_proxy, response);
-            }
+            Event::Run(work) => work(self),
             Event::Datagram {
                 session,
                 data,
@@ -968,7 +825,8 @@ impl Server {
         i
     }
 
-    fn accept_connection(&mut self, socket: Box<dyn ByteStream>, origin: ClientOrigin, datagrams: Option<DatagramState>) {
+    /// Takes a new connection from `origin`; `datagrams` for a WebTransport session.
+    pub fn accept_connection(&mut self, socket: Box<dyn ByteStream>, origin: ClientOrigin, datagrams: Option<DatagramState>) {
         if self.state != ServerState::WaitingPlayers {
             socket.shutdown_stream();
             return;
@@ -995,14 +853,14 @@ impl Server {
         let mut hello = HANDSHAKE_PROTOCOL.to_le_bytes().to_vec();
         hello.extend_from_slice(&index.to_le_bytes());
         conn.try_send_data(hello);
-        let offer = self.web_transport.as_ref().filter(|_| datagrams.is_none());
+        let offer = self.web_transport_offer.as_ref().filter(|_| datagrams.is_none());
         let request = HandshakeRequest {
             mod_id: Some(self.game_mod.data.manifest.id.clone()),
             version: Some(self.game_mod.data.manifest.metadata.version.clone()),
             auth_token: Some(token),
-            web_transport_port: offer.map_or(0, |_| self.settings.listen_port as i32),
+            web_transport_port: offer.map_or(0, |o| o.port as i32),
             web_transport_protocol: offer.map_or(0, |_| rustora_net::compact::PROTOCOL_VERSION),
-            web_transport_certificate_hash: offer.and_then(ServerEndpoint::certificate_hash),
+            web_transport_certificate_hash: offer.and_then(|o| o.certificate_hash.clone()),
         };
         let order = RawOrder::handshake("HandshakeRequest", &request.serialize());
         conn.try_send_data(create_frame(0, 0, &order.serialize()));
@@ -1134,18 +992,18 @@ impl Server {
         self.is_independent() && (self.settings.require_authentication || !self.settings.profile_id_whitelist.is_empty())
     }
 
-    /// Looks up the player profile on a thread; [`Event::Authenticated`] continues on the server thread.
+    /// Queues the lookup of the player profile for the server process; [`Event::Authenticated`] continues.
     fn start_authentication(&mut self, player_index: i32, mut client: Client, fingerprint: String, signature: String) {
         let Some(token) = self.conn(player_index).map(|c| c.auth_token.clone()) else {
             return;
         };
         client.fingerprint = Some(fingerprint.clone());
         self.pending_authentication.insert(player_index, client);
-        let url = format!("{}{fingerprint}", self.settings.player_profile_url);
-        let events = self.events_tx.clone();
-        std::thread::spawn(move || {
-            let profile = rustora_net::web::get(&url).and_then(|yaml| check_profile(&yaml, &token, &signature));
-            let _ = events.send(Event::Authenticated { player_index, profile });
+        self.profile_lookups.push(ProfileLookup {
+            player_index,
+            url: format!("{}{fingerprint}", self.settings.player_profile_url),
+            token,
+            signature,
         });
     }
 
@@ -1265,7 +1123,7 @@ impl Server {
             d.push(from, number, data, Instant::now());
             return;
         }
-        let sent = self.conn(player_index).is_some_and(|c| c.try_send_data(frame));
+        let sent = self.conn_mut(player_index).is_some_and(|c| c.try_send_data(frame));
         if !sent {
             self.drop_client(player_index);
             log::info!(target: "server", "Dropping client {player_index} because dispatching orders failed!");
@@ -1419,11 +1277,11 @@ impl Server {
         false
     }
 
-    pub(crate) fn run_time(&self) -> u64 {
+    pub fn run_time(&self) -> u64 {
         run_time(self.start)
     }
 
-    pub(crate) fn events_sender(&self) -> Sender<Event> {
+    pub fn events_sender(&self) -> Sender<Event> {
         self.events_tx.clone()
     }
 
@@ -1544,7 +1402,7 @@ impl Server {
         let ticks = d.accept(batch);
         d.acknowledge(d.last_tick(), Instant::now());
         if let Some(marker) = marker
-            && let Some(c) = self.conn(player_index)
+            && let Some(c) = self.conn_mut(player_index)
         {
             c.try_send_data(create_frame(0, 0, &marker));
         }
@@ -1906,7 +1764,7 @@ impl Server {
 
     /// `SyncLobbyInfo`.
     pub fn sync_lobby_info(&mut self) {
-        self.master_server_changed();
+        self.lobby_changed();
         if self.state == ServerState::WaitingPlayers {
             self.broadcast_order("SyncInfo", &self.lobby.serialize());
         }
@@ -1914,7 +1772,7 @@ impl Server {
 
     /// `SyncLobbyClients`.
     pub fn sync_lobby_clients(&mut self) {
-        self.master_server_changed();
+        self.lobby_changed();
         if self.state == ServerState::WaitingPlayers {
             self.broadcast_order("SyncLobbyClients", &self.lobby.serialize_clients());
             self.ping_updated = Instant::now();
@@ -1923,7 +1781,7 @@ impl Server {
 
     /// `SyncLobbySlots`.
     pub fn sync_lobby_slots(&mut self) {
-        self.master_server_changed();
+        self.lobby_changed();
         if self.state == ServerState::WaitingPlayers {
             self.broadcast_order("SyncLobbySlots", &self.lobby.serialize_slots());
         }
@@ -1931,7 +1789,7 @@ impl Server {
 
     /// `SyncLobbyGlobalSettings`.
     pub fn sync_lobby_global_settings(&mut self) {
-        self.master_server_changed();
+        self.lobby_changed();
         if self.state == ServerState::WaitingPlayers {
             self.broadcast_order("SyncLobbyGlobalSettings", &self.lobby.serialize_global_settings());
         }
@@ -1973,10 +1831,9 @@ impl Server {
             .cloned()
             .expect("mod defines the default game speed");
         let players = self.validated_conn_indices();
-        self.master_server_changed();
+        self.lobby_changed();
         self.order_buffer = Some(OrderBuffer::start(speed.timestep, players.clone()));
         self.state = ServerState::GameStarted;
-        self.accepting.store(false, Ordering::Relaxed);
         if self.is_multiplayer() {
             self.order_latency = speed.order_latency;
         }

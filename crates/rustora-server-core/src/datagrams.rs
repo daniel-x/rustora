@@ -15,7 +15,8 @@
 //! the game, instead of on the stream.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use rustora_net::compact::{self, ClientBatch, EntrySender, Payload, ServerBatch, ServerDatagram, Tick, TickReceiver};
 use rustora_net::webtransport::DatagramLink;

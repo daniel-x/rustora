@@ -11,12 +11,10 @@ use std::sync::mpsc::Sender;
 
 use rustora_core::world_types::MersenneTwister;
 use rustora_net::beacon::{Beacon, DISCOVERY_PORT, LAN_GAME_BEACON};
-use rustora_net::game_server::{GameClient, GameServer};
 use rustora_net::irc::{self, IrcClient, IrcConfig, IrcEvent, NICK_LEN};
 use rustora_net::irc_games::{self, now_millis};
-
-use crate::connection::Event;
-use crate::server::{Server, ServerState};
+use rustora_server_core::connection::Event;
+use rustora_server_core::server::Server;
 
 const MASTER_PING_INTERVAL: u64 = 3 * 60 * 1000;
 const RATE_LIMIT_INTERVAL: u64 = 1000;
@@ -50,6 +48,7 @@ pub struct MasterServerPinger {
     beacon: Option<Beacon>,
     session_guid: String,
     last_ping: u64,
+    /// The last change of the game, from [`Server::lobby_changed_at`] or every `MASTER_PING_INTERVAL`.
     last_changed: u64,
     is_initial_ping: Arc<AtomicBool>,
     is_busy: Arc<AtomicBool>,
@@ -126,14 +125,6 @@ pub fn parse_master_response(text: &str) -> Vec<String> {
     out
 }
 
-fn state_number(state: ServerState) -> i32 {
-    match state {
-        ServerState::WaitingPlayers => 1,
-        ServerState::GameStarted => 2,
-        ServerState::ShuttingDown => 3,
-    }
-}
-
 /// `UpdateMasterServer` on a thread. Messages come back to the server thread as events.
 fn update_master_server(url: String, data: String, events: Sender<Event>, initial: Arc<AtomicBool>, busy: Arc<AtomicBool>) {
     busy.store(true, Ordering::Relaxed);
@@ -156,74 +147,40 @@ fn update_master_server(url: String, data: String, events: Sender<Event>, initia
     });
 }
 
-impl Server {
-    /// `GameServer(Server)`.
-    fn game_server(&self) -> GameServer {
-        let manifest = &self.game_mod.data.manifest;
-        let lobby = &self.lobby;
-        let open_slots = lobby.slots.values().filter(|s| !s.closed).count() as i32;
-        let bots = lobby.clients.iter().filter(|c| c.is_bot()).count() as i32;
-        let mut clients: Vec<GameClient> = lobby.clients.iter().map(GameClient::from_client).collect();
-        if self.dummy_present() {
-            clients.push(GameClient::from_client(&self.dummy_client(0, lobby)));
-        }
-        GameServer {
-            name: Some(self.settings.name.clone()),
-            address: Some(format!("0.0.0.0:{}", self.settings.listen_port)),
-            state: state_number(self.state),
-            max_players: open_slots - bots,
-            map: Some(self.map.uid.clone()),
-            mod_id: Some(manifest.id.clone()),
-            version: Some(manifest.metadata.version.clone()),
-            mod_title: Some(self.game_mod.message(&manifest.metadata.title)),
-            mod_website: Some(manifest.metadata.website.clone()),
-            mod_icon32: Some(manifest.metadata.web_icon32.clone()),
-            protected: !self.settings.password.is_empty(),
-            authentication: self.authentication_required(),
-            clients,
-            disabled_spawn_points: lobby.disabled_spawn_points.iter().copied().collect(),
-            ..Default::default()
-        }
-    }
-
-    /// `LobbyInfoSynced` and `GameStarted` of the pinger.
-    pub(crate) fn master_server_changed(&mut self) {
-        self.master_server.last_changed = self.run_time();
-    }
-
-    fn post_to_master_server(&self, data: String) {
+impl MasterServerPinger {
+    fn post_to_master_server(&self, server: &Server, data: String) {
         update_master_server(
-            self.settings.server_advertise_url.clone(),
+            server.settings.server_advertise_url.clone(),
             data,
-            self.events_sender(),
-            self.master_server.is_initial_ping.clone(),
-            self.master_server.is_busy.clone(),
+            server.events_sender(),
+            self.is_initial_ping.clone(),
+            self.is_busy.clone(),
         );
     }
 
-    /// `MasterServerPinger.Tick`.
-    pub(crate) fn master_server_tick(&mut self) {
-        let now = self.run_time();
-        if now.saturating_sub(self.master_server.last_changed) > MASTER_PING_INTERVAL {
-            self.master_server.last_changed = now;
+    /// `MasterServerPinger.Tick`, and the IRC advertisement.
+    pub fn tick(&mut self, server: &Server) {
+        let now = server.run_time();
+        self.last_changed = self.last_changed.max(server.lobby_changed_at);
+        if now.saturating_sub(self.last_changed) > MASTER_PING_INTERVAL {
+            self.last_changed = now;
         }
-        let pinger = &self.master_server;
-        let changed = pinger.last_changed > pinger.last_ping && now.saturating_sub(pinger.last_ping) > RATE_LIMIT_INTERVAL;
-        let first = pinger.is_initial_ping.load(Ordering::Relaxed);
-        if pinger.is_busy.load(Ordering::Relaxed) || !(changed || first) {
-            return;
+        let changed = self.last_changed > self.last_ping && now.saturating_sub(self.last_ping) > RATE_LIMIT_INTERVAL;
+        let first = self.is_initial_ping.load(Ordering::Relaxed);
+        if !self.is_busy.load(Ordering::Relaxed) && (changed || first) {
+            let game = server.game_server();
+            if server.settings.advertise_online {
+                self.post_to_master_server(server, game.to_post_data(None));
+            } else {
+                self.is_initial_ping.store(false, Ordering::Relaxed);
+            }
+            if let Some(beacon) = &self.beacon {
+                beacon.set_data(&game.to_post_data(Some(&self.session_guid)));
+            }
+            self.irc.pending = true;
+            self.last_ping = now;
         }
-        let game = self.game_server();
-        if self.settings.advertise_online {
-            self.post_to_master_server(game.to_post_data(None));
-        } else {
-            self.master_server.is_initial_ping.store(false, Ordering::Relaxed);
-        }
-        if let Some(beacon) = &self.master_server.beacon {
-            beacon.set_data(&game.to_post_data(Some(&self.master_server.session_guid)));
-        }
-        self.master_server.irc.pending = true;
-        self.master_server.last_ping = now;
+        self.irc_tick(server);
     }
 
     /// The nick of attempt `attempt`: `ora_srv_` and 8 hex digits.
@@ -244,13 +201,13 @@ impl Server {
 
     /// Keeps the IRC connection up while the game is advertised online, answers queries, and sends the pending
     /// advertisement once the rate limit allows.
-    pub(crate) fn irc_tick(&mut self) {
-        if !self.settings.advertise_online || !self.master_server.is_multiplayer {
+    fn irc_tick(&mut self, server: &Server) {
+        if !server.settings.advertise_online || !self.is_multiplayer {
             return;
         }
-        let now = self.run_time();
-        let seed = self.master_server.nick_seed;
-        let advertiser = &mut self.master_server.irc;
+        let now = server.run_time();
+        let seed = self.nick_seed;
+        let advertiser = &mut self.irc;
         if advertiser.client.is_none() && now >= advertiser.retry_at {
             advertiser.client = Some(IrcClient::connect(Self::irc_config(seed)));
         }
@@ -283,26 +240,25 @@ impl Server {
         if advertiser.joined && advertiser.pending && allowed {
             advertiser.pending = false;
             advertiser.last_sent = Some(now);
-            self.send_irc_advertisement();
+            self.send_irc_advertisement(server);
         }
     }
 
-    fn send_irc_advertisement(&self) {
-        let pinger = &self.master_server;
-        if let (Some(client), true) = (&pinger.irc.client, pinger.irc.joined) {
-            let line = irc_games::advertisement(&self.game_server(), &pinger.session_guid, now_millis());
+    fn send_irc_advertisement(&self, server: &Server) {
+        if let (Some(client), true) = (&self.irc.client, self.irc.joined) {
+            let line = irc_games::advertisement(&server.game_server(), &self.session_guid, now_millis());
             client.send(irc::SERVERS_CHANNEL, &line);
         }
     }
 
     /// `ServerShutdown` of the pinger: removes the game from the lists.
-    pub(crate) fn master_server_shutdown(&mut self) {
-        if self.settings.advertise_online {
-            self.post_to_master_server(self.game_server().to_post_data(None));
+    pub fn shutdown(&mut self, server: &Server) {
+        if server.settings.advertise_online {
+            self.post_to_master_server(server, server.game_server().to_post_data(None));
         }
-        self.send_irc_advertisement();
-        self.master_server.irc = IrcAdvertiser::default();
-        if let Some(beacon) = self.master_server.beacon.take() {
+        self.send_irc_advertisement(server);
+        self.irc = IrcAdvertiser::default();
+        if let Some(beacon) = self.beacon.take() {
             beacon.stop();
         }
     }

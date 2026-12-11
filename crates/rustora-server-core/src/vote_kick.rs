@@ -4,7 +4,7 @@
 //! Vote kicking of players in a running game (`OpenRA.Game/Server/VoteKickTracker.cs`).
 
 use rustora_core::hash::HashMap;
-use std::time::Instant;
+use web_time::Instant;
 
 use rustora_core::hash::IndexMap;
 use rustora_net::order::RawOrder;

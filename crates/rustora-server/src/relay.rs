@@ -18,14 +18,15 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use rustora_net::compact::{self, ClientBatch, ClientDatagram, ServerDatagram};
 use rustora_net::order::order_type;
 use rustora_net::stream::ByteStream;
 use rustora_net::webtransport::{DatagramLink, RelayRefusal, RelaySession};
 
-use crate::datagrams::DatagramState;
+use rustora_server_core::datagrams::DatagramState;
 
 /// The most relays of the process.
 const MAX_RELAYS: usize = 200;

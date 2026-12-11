@@ -4,14 +4,17 @@
 //! A client connection of the server (`OpenRA.Game/Server/Connection.cs`). A reader thread parses packets and
 //! answers ping replies, a writer thread drains the send queue and sends pings; everything else goes to the
 //! server thread as an [`Event`]. Two blocking threads send each packet as soon as it is queued. The stream is a TCP
-//! socket, or an in-memory pipe for a client in the same process.
+//! socket, or an in-memory pipe for a client in the same process. The browser has no threads: there the server reads
+//! the pipe of its in-process client in each step and writes to it directly, see [`Connection::poll`].
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use rustora_net::order::order_type;
 use rustora_net::stream::ByteStream;
@@ -53,14 +56,8 @@ impl std::fmt::Display for ClientOrigin {
 pub enum Event {
     /// A new client stream and where it comes from.
     Connect(Box<dyn ByteStream>, ClientOrigin),
-    /// A new WebTransport session and its number.
-    WebTransport(u64, rustora_net::webtransport::Session),
-    /// A map download of a web client: the request URL of the map repository and the writer of the response.
-    MapRequest {
-        remote: std::net::SocketAddr,
-        url: String,
-        response: rustora_net::webtransport::AssetResponse,
-    },
+    /// Work of the server process on the Server object, such as a new WebTransport session or a map download.
+    Run(Box<dyn FnOnce(&mut crate::server::Server) + Send>),
     /// A datagram of the WebTransport session with this number, and when it arrived in [`run_time`] milliseconds.
     Datagram { session: u64, data: Vec<u8>, received_ms: u64 },
     Packet {
@@ -113,10 +110,32 @@ pub struct Connection {
     /// The datagrams of a WebTransport client; `None` for a TCP or in-process client.
     pub datagrams: Option<crate::datagrams::DatagramState>,
     connected_at: Instant,
-    send: Option<Sender<Vec<u8>>>,
+    transport: Transport,
     last_received: Arc<AtomicU64>,
     bytes_received: Arc<AtomicU64>,
     bytes_sent: Arc<AtomicU64>,
+}
+
+/// How a connection moves its data.
+enum Transport {
+    /// Reader and writer threads; `None` once the connection is disposed.
+    Threads(Option<Sender<Vec<u8>>>),
+    /// The server reads and writes the stream itself, see [`Connection::poll`].
+    Polled(Box<Polled>),
+}
+
+/// The state of a connection without threads.
+struct Polled {
+    socket: Box<dyn ByteStream>,
+    /// Bytes of a frame that has not arrived in full.
+    buffer: Vec<u8>,
+    events: Sender<Event>,
+    is_multiplayer: bool,
+    stream_pings: bool,
+    next_ping: Instant,
+    ping_history: VecDeque<i32>,
+    /// The end of the stream was reported.
+    ended: bool,
 }
 
 /// Milliseconds since the server started, the `Game.RunTime` of the server process.
@@ -148,6 +167,18 @@ impl Connection {
         is_multiplayer: bool,
         stream_pings: bool,
     ) -> std::io::Result<Connection> {
+        if cfg!(target_arch = "wasm32") {
+            return Ok(Connection::polled(
+                player_index,
+                auth_token,
+                socket,
+                origin,
+                events,
+                start,
+                is_multiplayer,
+                stream_pings,
+            ));
+        }
         let writer_socket = socket.try_clone_stream()?;
         let (send, queue) = channel();
         let last_received = Arc::new(AtomicU64::new(run_time(start)));
@@ -182,11 +213,113 @@ impl Connection {
             capture: Some(Vec::new()),
             datagrams: None,
             connected_at: Instant::now(),
-            send: Some(send),
+            transport: Transport::Threads(Some(send)),
             last_received,
             bytes_received,
             bytes_sent,
         })
+    }
+
+    /// A connection without threads, which [`Connection::poll`] serves.
+    #[allow(clippy::too_many_arguments)]
+    pub fn polled(
+        player_index: i32,
+        auth_token: String,
+        socket: Box<dyn ByteStream>,
+        origin: ClientOrigin,
+        events: Sender<Event>,
+        start: Instant,
+        is_multiplayer: bool,
+        stream_pings: bool,
+    ) -> Connection {
+        let polled = Polled {
+            socket,
+            buffer: Vec::new(),
+            events,
+            is_multiplayer,
+            stream_pings,
+            next_ping: Instant::now() + PING_INTERVAL,
+            ping_history: VecDeque::with_capacity(MAX_PING_SAMPLES),
+            ended: false,
+        };
+        Connection {
+            player_index,
+            auth_token,
+            origin,
+            validated: false,
+            last_orders_frame: 0,
+            timeout_message_shown: false,
+            last_action: run_time(start),
+            idle_warned: false,
+            drop_reason: None,
+            capture: Some(Vec::new()),
+            datagrams: None,
+            connected_at: Instant::now(),
+            transport: Transport::Polled(Box::new(polled)),
+            last_received: Arc::new(AtomicU64::new(run_time(start))),
+            bytes_received: Arc::new(AtomicU64::new(0)),
+            bytes_sent: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Serves a connection without threads: sends a ping when one is due and hands the frames that arrived to the
+    /// server as events, like the reader thread does. Other connections have nothing to do here.
+    pub fn poll(&mut self, start: Instant) {
+        let Transport::Polled(p) = &mut self.transport else {
+            return;
+        };
+        if p.ended {
+            return;
+        }
+        if p.stream_pings && Instant::now() >= p.next_ping {
+            p.next_ping = Instant::now() + PING_INTERVAL;
+            let ping = ping_frame(run_time(start));
+            if p.socket.write_all(&ping).is_ok() {
+                self.bytes_sent.fetch_add(ping.len() as u64, Ordering::Relaxed);
+            }
+        }
+        let mut chunk = [0u8; 16384];
+        let reason = loop {
+            match p.socket.try_read(&mut chunk) {
+                Ok(0) => break Some("closed by the client".to_string()),
+                Ok(n) => {
+                    p.buffer.extend_from_slice(&chunk[..n]);
+                    self.last_received.store(run_time(start), Ordering::Relaxed);
+                    self.bytes_received.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break None,
+                Err(e) => break Some(e.to_string()),
+            }
+        };
+        let player_index = self.player_index;
+        while p.buffer.len() >= 8 {
+            let length = i32::from_le_bytes(p.buffer[0..4].try_into().unwrap()) - 4;
+            let frame = i32::from_le_bytes(p.buffer[4..8].try_into().unwrap());
+            if length < 0 || (p.is_multiplayer && length > MAX_ORDER_LENGTH) {
+                let _ = p.events.send(Event::OversizedFrame {
+                    player_index,
+                    length: length.wrapping_add(4),
+                    frame,
+                });
+                p.ended = true;
+                let _ = p.events.send(Event::Disconnect {
+                    player_index,
+                    reason: "oversized frame".to_string(),
+                });
+                return;
+            }
+            let end = 8 + length as usize;
+            if p.buffer.len() < end {
+                break;
+            }
+            let data = p.buffer[8..end].to_vec();
+            p.buffer.drain(..end);
+            let _ = p.events.send(frame_event(player_index, frame, data, &mut p.ping_history, start));
+        }
+        if let Some(reason) = reason {
+            p.ended = true;
+            let _ = p.events.send(Event::Disconnect { player_index, reason });
+        }
     }
 
     /// The bytes received from and sent to the client so far.
@@ -194,9 +327,18 @@ impl Connection {
         (self.bytes_received.load(Ordering::Relaxed), self.bytes_sent.load(Ordering::Relaxed))
     }
 
-    /// Queues `data` for sending; false once the connection is closed.
-    pub fn try_send_data(&self, data: Vec<u8>) -> bool {
-        self.send.as_ref().is_some_and(|s| s.send(data).is_ok())
+    /// Queues `data` for sending, or writes it on a connection without threads; false once the connection is closed.
+    pub fn try_send_data(&mut self, data: Vec<u8>) -> bool {
+        match &mut self.transport {
+            Transport::Threads(send) => send.as_ref().is_some_and(|s| s.send(data).is_ok()),
+            Transport::Polled(p) => {
+                let sent = !p.ended && p.socket.write_all(&data).is_ok();
+                if sent {
+                    self.bytes_sent.fetch_add(data.len() as u64, Ordering::Relaxed);
+                }
+                sent
+            }
+        }
     }
 
     /// Milliseconds since the client connected, the `ConnectionTimer`.
@@ -216,7 +358,13 @@ impl Connection {
 
     /// Closes the socket after the queued data is sent.
     pub fn dispose(&mut self) {
-        self.send = None;
+        match &mut self.transport {
+            Transport::Threads(send) => *send = None,
+            Transport::Polled(p) => {
+                p.ended = true;
+                p.socket.shutdown_stream();
+            }
+        }
     }
 }
 
@@ -274,7 +422,7 @@ fn read_loop(
     is_multiplayer: bool,
     counters: &ReadCounters,
 ) -> std::io::Result<()> {
-    let mut ping_history = std::collections::VecDeque::with_capacity(MAX_PING_SAMPLES);
+    let mut ping_history = VecDeque::with_capacity(MAX_PING_SAMPLES);
     loop {
         let mut header = [0u8; 8];
         read_exact_counted(&mut socket, &mut header, start, counters)?;
@@ -290,26 +438,29 @@ fn read_loop(
         }
         let mut data = vec![0u8; length as usize];
         read_exact_counted(&mut socket, &mut data, start, counters)?;
-        if data.len() == 10 && data[0] == order_type::PING {
-            if ping_history.len() == MAX_PING_SAMPLES {
-                ping_history.pop_front();
-            }
-            let sent = i64::from_le_bytes(data[1..9].try_into().unwrap());
-            ping_history.push_back((run_time(start) as i64 - sent) as i32);
-            let _ = events.send(Event::Ping {
-                player_index,
-                history: ping_history.iter().copied().collect(),
-                queue_length: data[9],
-            });
-        } else {
-            let received_ms = run_time(start);
-            let _ = events.send(Event::Packet {
-                player_index,
-                frame,
-                data,
-                received_ms,
-            });
+        let _ = events.send(frame_event(player_index, frame, data, &mut ping_history, start));
+    }
+}
+
+/// The event of a frame from the client: a ping answer, which adds to `ping_history`, or a packet.
+fn frame_event(player_index: i32, frame: i32, data: Vec<u8>, ping_history: &mut VecDeque<i32>, start: Instant) -> Event {
+    if data.len() == 10 && data[0] == order_type::PING {
+        if ping_history.len() == MAX_PING_SAMPLES {
+            ping_history.pop_front();
         }
+        let sent = i64::from_le_bytes(data[1..9].try_into().unwrap());
+        ping_history.push_back((run_time(start) as i64 - sent) as i32);
+        return Event::Ping {
+            player_index,
+            history: ping_history.iter().copied().collect(),
+            queue_length: data[9],
+        };
+    }
+    Event::Packet {
+        player_index,
+        frame,
+        data,
+        received_ms: run_time(start),
     }
 }
 
@@ -342,5 +493,51 @@ mod tests {
         assert!(c.time_since_last_response(start) < 50);
         c.record_response(0);
         assert!(c.time_since_last_response(start) < 50);
+    }
+
+    /// A connection without threads hands the frames that arrived to the server when polled, also a frame that came
+    /// in parts, writes at once, and reports the end of the stream once.
+    #[test]
+    fn a_polled_connection_reads_on_poll() {
+        let start = Instant::now();
+        let (socket, mut client) = rustora_net::stream::pipe();
+        let (events, received) = channel();
+        let mut c = Connection::polled(
+            1,
+            String::new(),
+            Box::new(socket),
+            ClientOrigin::InProcess,
+            events,
+            start,
+            false,
+            true,
+        );
+        let frame = |number: i32, data: &[u8]| {
+            let mut out = (data.len() as i32 + 4).to_le_bytes().to_vec();
+            out.extend_from_slice(&number.to_le_bytes());
+            out.extend_from_slice(data);
+            out
+        };
+        let orders = frame(3, &[1, 2, 3]);
+        client.write_all(&orders[..5]).unwrap();
+        c.poll(start);
+        assert!(received.try_recv().is_err());
+        client.write_all(&orders[5..]).unwrap();
+        let mut pong = vec![order_type::PING];
+        pong.extend_from_slice(&0i64.to_le_bytes());
+        pong.push(0);
+        client.write_all(&frame(0, &pong)).unwrap();
+        c.poll(start);
+        assert!(matches!(received.try_recv(), Ok(Event::Packet { frame: 3, ref data, .. }) if data == &[1, 2, 3]));
+        assert!(matches!(received.try_recv(), Ok(Event::Ping { player_index: 1, .. })));
+        assert!(c.try_send_data(vec![9, 9]));
+        let mut buf = [0u8; 2];
+        client.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, [9, 9]);
+        client.shutdown_stream();
+        c.poll(start);
+        c.poll(start);
+        assert!(matches!(received.try_recv(), Ok(Event::Disconnect { player_index: 1, .. })));
+        assert!(received.try_recv().is_err());
     }
 }

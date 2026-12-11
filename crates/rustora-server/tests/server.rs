@@ -26,8 +26,8 @@ use rustora_net::order::{RawOrder, RawTarget, order_type};
 use rustora_net::session::{Client, ClientState, Session};
 use rustora_net::stream::ByteStream;
 use rustora_net::webtransport::{self, RelayRefusal, RelaySession, SessionHandler};
-use rustora_server::mod_info::ServerMod;
-use rustora_server::server::{LocalConnector, Server, ServerSettings, ServerType};
+use rustora_server_core::mod_info::ServerMod;
+use rustora_server_core::server::{LocalConnector, Server, ServerSettings, ServerType};
 
 const MAP: &str = "ore-lord.oramap";
 

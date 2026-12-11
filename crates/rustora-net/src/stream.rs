@@ -14,6 +14,12 @@ pub trait ByteStream: Read + Write + Send {
     fn try_clone_stream(&self) -> std::io::Result<Box<dyn ByteStream>>;
     /// Closes both directions. A blocked read on either end returns end of file.
     fn shutdown_stream(&self);
+
+    /// Reads what has arrived without waiting: `WouldBlock` when nothing has, 0 at the end. Streams that cannot read
+    /// without waiting read like [`Read::read`].
+    fn try_read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.read(buf)
+    }
 }
 
 impl ByteStream for TcpStream {
@@ -109,6 +115,17 @@ impl ByteStream for PipeEnd {
         self.incoming.close();
         self.outgoing.close();
     }
+
+    fn try_read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let empty = {
+            let buffer = self.incoming.buffer.lock().unwrap_or_else(|e| e.into_inner());
+            buffer.data.is_empty() && !buffer.closed
+        };
+        if empty {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        self.read(buf)
+    }
 }
 
 #[cfg(test)]
@@ -132,5 +149,16 @@ mod tests {
         c.shutdown_stream();
         assert_eq!(b.read(&mut buf).unwrap(), 0);
         assert!(b.write(b"x").is_err());
+    }
+
+    #[test]
+    fn try_read_does_not_wait() {
+        let (mut a, mut b) = pipe();
+        let mut buf = [0u8; 4];
+        assert_eq!(b.try_read(&mut buf).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        a.write_all(b"ping").unwrap();
+        assert_eq!(b.try_read(&mut buf).unwrap(), 4);
+        a.shutdown_stream();
+        assert_eq!(b.try_read(&mut buf).unwrap(), 0);
     }
 }

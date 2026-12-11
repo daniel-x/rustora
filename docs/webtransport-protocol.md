@@ -7,7 +7,7 @@ handshake, in the lobby and in the game. OpenRA has no such protocol. Its TCP pr
 WebTransport clients play in the same game.
 
 The code is `crates/rustora-net/src/compact.rs` (messages), `crates/rustora-net/src/webtransport.rs` (sessions),
-`crates/rustora-server/src/datagrams.rs` (server side) and `crates/rustora-launch/src/net_client.rs` (native
+`crates/rustora-server-core/src/datagrams.rs` (server side) and `crates/rustora-launch/src/net_client.rs` (native
 client). Integers are little endian unless this document says varint.
 
 ## Compatibility

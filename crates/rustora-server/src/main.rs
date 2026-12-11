@@ -32,8 +32,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustora_core::log_channels;
-use rustora_server::mod_info::ServerMod;
-use rustora_server::server::{LocalConnector, Server, ServerSettings, ServerType};
+use rustora_server::host::Host;
+use rustora_server_core::mod_info::ServerMod;
+use rustora_server_core::server::{LocalConnector, ServerSettings, ServerType};
 
 /// The start of the line that announces the port.
 const LISTENING_ON_PORT: &str = "Listening on port ";
@@ -179,14 +180,14 @@ fn main() {
     let mut web_transport = None;
     loop {
         let result = ServerMod::load(&engine, &support, &mod_id, &std::mem::take(&mut map_packages))
-            .and_then(|game_mod| Server::with_web_transport(settings.clone(), game_mod, web_transport.take()))
-            .map(|mut server| {
-                settings.listen_port = server.settings.listen_port;
-                *running.lock().unwrap_or_else(|e| e.into_inner()) = Some(server.local_connector());
+            .and_then(|game_mod| Host::new(settings.clone(), game_mod, web_transport.take()))
+            .map(|mut host| {
+                settings.listen_port = host.server.settings.listen_port;
+                *running.lock().unwrap_or_else(|e| e.into_inner()) = Some(host.local_connector());
                 announce_port(settings.listen_port);
-                server.run();
+                host.run();
                 *running.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                web_transport = server.take_web_transport();
+                web_transport = host.take_web_transport();
             });
         if let Err(e) = result {
             log::error!(target: "server", "server failed: {e}");

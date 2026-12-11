@@ -38,7 +38,7 @@ use rustora_net::lobby_setup::InitialLobby;
 use rustora_net::order::RawOrder;
 use rustora_net::session::{ClientState, ConnectionQuality, Session};
 #[cfg(not(target_arch = "wasm32"))]
-use rustora_server::server::{ServerSettings, ServerType};
+use rustora_server_core::server::{ServerSettings, ServerType};
 use rustora_ui::fluent::{MessageArg, Messages};
 use rustora_ui::logic::color_picker::ColorRules;
 use rustora_ui::logic::{ColorRulesLookup, LobbyRulesLookup};

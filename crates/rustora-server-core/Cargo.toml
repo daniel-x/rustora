@@ -1,0 +1,33 @@
+[package]
+name = "rustora-server-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "0.23"
+indexmap = "2"
+log = "0.4"
+rsa = "0.9"
+rustora-core = { path = "../rustora-core" }
+rustora-derive = { path = "../rustora-derive" }
+rustora-fs = { path = "../rustora-fs" }
+rustora-game = { path = "../rustora-game" }
+rustora-net = { path = "../rustora-net" }
+sha1 = { version = "0.10", features = ["oid"] }
+web-time = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+## The browser build runs the Server object of single player games in the client.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"] }
+getrandom = { version = "0.2", features = ["js"] }
+
+[dev-dependencies]
+rand = "0.8"
+rustora-client = { path = "../rustora-client" }
+
+[lints]
+workspace = true

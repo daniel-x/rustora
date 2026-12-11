@@ -19,6 +19,7 @@ rustora-mods-common = { path = "../rustora-mods-common" }
 rustora-render = { path = "../rustora-render" }
 rustora-scripting = { path = "../rustora-scripting", default-features = false }
 rustora-net = { path = "../rustora-net" }
+rustora-server-core = { path = "../rustora-server-core" }
 log = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 winit = "0.30"
@@ -26,14 +27,13 @@ image-webp = "0.2"
 web-time = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rustora-server = { path = "../rustora-server" }
 arboard = "3"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen-futures = "0.4"
 
 [features]
-## The Lua map scripts (rustora-scripting); the browser build goes without.
+## The Lua map scripts (rustora-scripting).
 default = ["lua"]
 lua = ["rustora-scripting/lua", "rustora-launch/lua", "rustora-ui/lua"]
 
