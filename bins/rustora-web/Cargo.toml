@@ -9,7 +9,7 @@ license.workspace = true
 crate-type = ["cdylib"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-rustora-app = { path = "../../crates/rustora-app", default-features = false }
+rustora-app = { path = "../../crates/rustora-app", default-features = false, features = ["lua"] }
 rustora-core = { path = "../../crates/rustora-core" }
 rustora-net = { path = "../../crates/rustora-net" }
 js-sys = "0.3"

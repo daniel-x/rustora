@@ -23,9 +23,11 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
-  # The crates of the browser client compile for wasm32, without Lua.
+  # The crates of the browser client compile for wasm32; only rustora-web enables Lua.
   wasm:
     runs-on: ubuntu-latest
+    env:
+      WASI_SDK_VERSION: "34"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -33,6 +35,10 @@ jobs:
           targets: wasm32-unknown-unknown
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Install wasi-sdk
+        run: |
+          curl -sSL "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-$WASI_SDK_VERSION/wasi-sdk-$WASI_SDK_VERSION.0-x86_64-linux.tar.gz" | tar xz
+          echo "WASI_SDK=$PWD/wasi-sdk-$WASI_SDK_VERSION.0-x86_64-linux" >> "$GITHUB_ENV"
       - run: >-
           cargo clippy --target wasm32-unknown-unknown --no-default-features
           -p rustora-web -p rustora-app -p rustora-launch -p rustora-ui -p rustora-render -p rustora-audio -- -D warnings

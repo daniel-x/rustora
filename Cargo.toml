@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/*", "bins/*"]
+exclude = ["third_party/lua-src"]
 
 [workspace.package]
 version = "0.1.16"
@@ -42,3 +43,6 @@ codegen-units = 1
 
 [profile.test]
 overflow-checks = false
+
+[patch.crates-io]
+lua-src = { path = "third_party/lua-src" }
