@@ -364,7 +364,10 @@ impl GameLoop {
     pub fn handle(&mut self, message: ToSim) {
         match message {
             ToSim::Window(event) => self.window_event(event),
-            ToSim::Resized(size) => self.window_size = size,
+            ToSim::Resized(size) => {
+                self.window_size = size;
+                self.client.resize((size.0 as i32, size.1 as i32));
+            }
             ToSim::Occluded(occluded) => self.suspended = occluded,
             ToSim::ScaleFactor(scale) => self.scale_factor = scale,
             ToSim::FrameTaken => {}

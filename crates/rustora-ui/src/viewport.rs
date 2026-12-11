@@ -120,6 +120,18 @@ impl Viewport {
         }
     }
 
+    /// rustora: takes a window of another size. The zooms follow its height, and the current zoom stays within them.
+    pub fn set_resolution(&mut self, resolution: (i32, i32)) {
+        if resolution == self.resolution {
+            return;
+        }
+        let zoom = self.zoom;
+        self.resolution = resolution;
+        self.update_zooms(self.distance);
+        let min = self.unlocked_min_zoom.unwrap_or(self.min_zoom);
+        self.set_zoom(zoom.clamp(min, self.max_zoom.max(min)));
+    }
+
     /// Port of `UpdateViewportZooms` with `resetCurrentZoom`.
     fn update_zooms(&mut self, distance: WorldViewport) {
         self.distance = distance;

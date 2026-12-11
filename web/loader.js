@@ -313,8 +313,63 @@ function resumeAudioOnInput() {
   }
 }
 
+// Switches the page between fullscreen and a window.
+function toggleFullscreen() {
+  if (document.fullscreenElement) {
+    document.exitFullscreen().catch(() => {});
+  } else {
+    document.documentElement.requestFullscreen().catch((e) => console.warn("No fullscreen: " + e));
+  }
+}
+
+// Keeps the keys of the page and the browser from the game, which takes all key events of its canvas and prevents
+// their default actions: Alt+Enter toggles fullscreen, and Ctrl+L (Cmd+L) focuses the address bar as usual. The key
+// releases of these keys stay from the game too.
+function handlePageKeys() {
+  const held = new Set();
+  const pageKey = (event) => {
+    const key = event.key.toLowerCase();
+    const command = event.ctrlKey || event.metaKey;
+    if (event.altKey && !command && key === "enter") {
+      return "fullscreen";
+    }
+    if (command && !event.altKey && !event.shiftKey && key === "l") {
+      return "browser";
+    }
+    return null;
+  };
+  window.addEventListener(
+    "keydown",
+    (event) => {
+      const action = pageKey(event);
+      if (!action) {
+        return;
+      }
+      held.add(event.code);
+      event.stopPropagation();
+      if (action === "fullscreen") {
+        event.preventDefault();
+        if (!event.repeat) {
+          toggleFullscreen();
+        }
+      }
+    },
+    { capture: true },
+  );
+  window.addEventListener(
+    "keyup",
+    (event) => {
+      if (held.delete(event.code)) {
+        event.stopPropagation();
+      }
+    },
+    { capture: true },
+  );
+}
+
 async function main() {
   resumeAudioOnInput();
+  handlePageKeys();
   wasm = await import("./rustora_web.js");
   await wasm.default({ module_or_path: await download("rustora_web_bg.wasm", "Downloading the game") });
   const root = await opfsRoot();

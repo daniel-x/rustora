@@ -12,7 +12,6 @@ use rustora_core::expression::IntegerExpression;
 use rustora_core::miniyaml::{MiniYaml, MiniYamlNode};
 use rustora_fs::ReadFs;
 
-use crate::draw::Rect;
 use crate::logic;
 use crate::widget::{Ui, WidgetArgs, WidgetId};
 use crate::widgets;
@@ -134,27 +133,12 @@ impl WidgetLoader {
         }
     }
 
-    /// Port of `Widget.Initialize`: evaluates the bounds.
+    /// Port of `Widget.Initialize`: evaluates the bounds and keeps the substitutions for a later relayout.
     fn initialize(&self, ui: &mut Ui, args: &WidgetArgs, id: WidgetId) {
-        let parent = ui
-            .node(id)
-            .parent
-            .map_or(Rect::new(0, 0, ui.resolution.0, ui.resolution.1), |p| ui.node(p).bounds);
-        let mut subs = args.substitutions.clone();
-        subs.insert("WINDOW_WIDTH".into(), ui.resolution.0);
-        subs.insert("WINDOW_HEIGHT".into(), ui.resolution.1);
-        subs.insert("PARENT_WIDTH".into(), parent.w);
-        subs.insert("PARENT_HEIGHT".into(), parent.h);
-        let node = ui.node(id);
-        let (ex, ey, ew, eh) = (node.x.clone(), node.y.clone(), node.width.clone(), node.height.clone());
-        let eval = |e: &Option<IntegerExpression>, subs: &HashMap<String, i32>| e.as_ref().map_or(0, |e| e.evaluate(subs));
-        let w = eval(&ew, &subs);
-        let h = eval(&eh, &subs);
-        subs.insert("WIDTH".into(), w);
-        subs.insert("HEIGHT".into(), h);
-        let x = eval(&ex, &subs);
-        let y = eval(&ey, &subs);
-        ui.node_mut(id).bounds = Rect::new(x, y, w, h);
+        ui.evaluate_bounds(id, &args.substitutions);
+        if !args.substitutions.is_empty() {
+            ui.node_mut(id).layout_substitutions = Some(Rc::new(args.substitutions.clone()));
+        }
     }
 
     /// Port of `Widget.PostInit`: creates the logic objects.

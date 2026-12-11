@@ -180,6 +180,9 @@ pub struct Widget {
     pub y: Option<IntegerExpression>,
     pub width: Option<IntegerExpression>,
     pub height: Option<IntegerExpression>,
+    /// The substitutions of the widget arguments that the bounds were evaluated with, for [`Ui::relayout`]; `None`
+    /// when there were none.
+    pub layout_substitutions: Option<Rc<HashMap<String, i32>>>,
     pub logic: Vec<String>,
     pub visible: bool,
     pub ignore_mouse_over: bool,
@@ -375,6 +378,74 @@ impl Ui {
         ui
     }
 
+    /// Port of `Widget.Initialize`: evaluates the bounds of `id` from its expressions, with `substitutions`, the size
+    /// of the window and of the parent, and its own size for the position.
+    pub fn evaluate_bounds(&mut self, id: WidgetId, substitutions: &HashMap<String, i32>) {
+        let parent = self
+            .node(id)
+            .parent
+            .map_or(Rect::new(0, 0, self.resolution.0, self.resolution.1), |p| self.node(p).bounds);
+        let mut subs = substitutions.clone();
+        subs.insert("WINDOW_WIDTH".into(), self.resolution.0);
+        subs.insert("WINDOW_HEIGHT".into(), self.resolution.1);
+        subs.insert("PARENT_WIDTH".into(), parent.w);
+        subs.insert("PARENT_HEIGHT".into(), parent.h);
+        let node = self.node(id);
+        let eval = |e: &Option<IntegerExpression>, subs: &HashMap<String, i32>| e.as_ref().map_or(0, |e| e.evaluate(subs));
+        let (w, h) = (eval(&node.width, &subs), eval(&node.height, &subs));
+        subs.insert("WIDTH".into(), w);
+        subs.insert("HEIGHT".into(), h);
+        let (x, y) = (eval(&node.x, &subs), eval(&node.y, &subs));
+        self.node_mut(id).bounds = Rect::new(x, y, w, h);
+    }
+
+    /// rustora: lays out the widgets for a window of `resolution` user interface pixels, which OpenRA does not do,
+    /// since its window keeps its size. A width or height whose expression depends on the size of the window, or on the
+    /// size of a parent that changed, gets evaluated again, and so does a position with such an expression, with the
+    /// current size of the widget. Everything else stays, also sizes and positions that logic set.
+    pub fn relayout(&mut self, resolution: (i32, i32)) {
+        if resolution == self.resolution {
+            return;
+        }
+        self.resolution = resolution;
+        let root = self.root;
+        self.node_mut(root).bounds = Rect::new(0, 0, resolution.0, resolution.1);
+        let mut pending: Vec<(WidgetId, bool)> = self.node(root).children.iter().map(|&c| (c, true)).collect();
+        while let Some((id, parent_resized)) = pending.pop() {
+            let parent = self
+                .node(id)
+                .parent
+                .map_or(Rect::new(0, 0, resolution.0, resolution.1), |p| self.node(p).bounds);
+            let node = self.node(id);
+            let depends = |e: &IntegerExpression| {
+                e.variables().iter().any(|v| match v.as_str() {
+                    "WINDOW_WIDTH" | "WINDOW_HEIGHT" => true,
+                    "PARENT_WIDTH" | "PARENT_HEIGHT" => parent_resized,
+                    _ => false,
+                })
+            };
+            let mut subs = node.layout_substitutions.as_deref().cloned().unwrap_or_default();
+            subs.insert("WINDOW_WIDTH".into(), resolution.0);
+            subs.insert("WINDOW_HEIGHT".into(), resolution.1);
+            subs.insert("PARENT_WIDTH".into(), parent.w);
+            subs.insert("PARENT_HEIGHT".into(), parent.h);
+            let evaluate = |e: &Option<IntegerExpression>, current: i32, subs: &HashMap<String, i32>| match e {
+                Some(e) if depends(e) => e.evaluate(subs),
+                _ => current,
+            };
+            let before = node.bounds;
+            let w = evaluate(&node.width, before.w, &subs);
+            let h = evaluate(&node.height, before.h, &subs);
+            subs.insert("WIDTH".into(), w);
+            subs.insert("HEIGHT".into(), h);
+            let x = evaluate(&node.x, before.x, &subs);
+            let y = evaluate(&node.y, before.y, &subs);
+            self.node_mut(id).bounds = Rect::new(x, y, w, h);
+            let resized = (w, h) != (before.w, before.h);
+            pending.extend(self.node(id).children.iter().map(|&c| (c, resized)));
+        }
+    }
+
     pub fn alloc(&mut self, kind: Rc<RefCell<dyn WidgetKind>>) -> WidgetId {
         let event_bounds = kind.borrow().event_bounds();
         let widget = Widget {
@@ -383,6 +454,7 @@ impl Ui {
             y: None,
             width: None,
             height: None,
+            layout_substitutions: None,
             logic: Vec::new(),
             visible: true,
             ignore_mouse_over: false,

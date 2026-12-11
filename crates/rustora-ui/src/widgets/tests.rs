@@ -449,3 +449,40 @@ fn the_lose_focus_action_of_a_removed_text_field_does_not_run() {
     ui.tick();
     assert!(!ui.exists(field));
 }
+
+/// A widget laid out from `x`, `y`, `width` and `height` expressions, below `parent`.
+fn laid_out(ui: &mut Ui, parent: WidgetId, [x, y, width, height]: [&str; 4]) -> WidgetId {
+    let id = ui.alloc(cell(ContainerWidget::default()));
+    let expression = |e: &str| Some(rustora_core::expression::IntegerExpression::new(e).unwrap());
+    let node = ui.node_mut(id);
+    (node.x, node.y, node.width, node.height) = (expression(x), expression(y), expression(width), expression(height));
+    ui.add_child(parent, id);
+    ui.evaluate_bounds(id, &Default::default());
+    id
+}
+
+/// A relayout centers a panel in the new window and keeps the height that logic gave it; a child that fills the
+/// panel's width follows it, a child of fixed size stays.
+#[test]
+fn relayout_follows_the_window_and_keeps_sizes_that_logic_set() {
+    let mut ui = new_ui();
+    let root = ui.root;
+    let panel = laid_out(
+        &mut ui,
+        root,
+        [
+            "(WINDOW_WIDTH - WIDTH) / 2",
+            "(WINDOW_HEIGHT - HEIGHT) / 2",
+            "WINDOW_WIDTH / 2",
+            "100",
+        ],
+    );
+    let filling = laid_out(&mut ui, panel, ["10", "10", "PARENT_WIDTH - 20", "20"]);
+    let fixed = laid_out(&mut ui, panel, ["10", "40", "50", "20"]);
+    assert_eq!(ui.node(panel).bounds, Rect::new(200, 250, 400, 100));
+    ui.node_mut(panel).bounds.h = 160;
+    ui.relayout((1200, 800));
+    assert_eq!(ui.node(panel).bounds, Rect::new(300, 320, 600, 160));
+    assert_eq!(ui.node(filling).bounds, Rect::new(10, 10, 580, 20));
+    assert_eq!(ui.node(fixed).bounds, Rect::new(10, 40, 50, 20));
+}

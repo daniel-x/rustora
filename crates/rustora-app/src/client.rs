@@ -1944,6 +1944,20 @@ impl Client {
         (w.max(1) as u32, h.max(1) as u32)
     }
 
+    /// rustora: takes a window of `window_size` pixels, e.g. after a browser window changed its size or went
+    /// fullscreen. The widgets get laid out for it and the world viewport gets its size.
+    pub fn resize(&mut self, window_size: (i32, i32)) {
+        if window_size == self.window_size {
+            return;
+        }
+        self.window_size = window_size;
+        let resolution = effective_resolution(window_size, self.ui_scale);
+        self.ui.relayout(resolution);
+        if let Some(shell) = &self.shell {
+            shell.viewport.borrow_mut().set_resolution(resolution);
+        }
+    }
+
     /// `Renderer.SetUIScale` and `RecalculateWidgetLayout`: the user interface gets the size of the window at the new
     /// scale, and the main menu is built anew for it, with the settings open, from where the scale is changed. The
     /// menu world keeps running with a viewport of the new size.
