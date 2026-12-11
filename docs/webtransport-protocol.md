@@ -78,7 +78,7 @@ later clients get the file from memory. A failed download leaves the memory. The
   joined. When the server fails, e.g. a server that serves no maps, and without such a server, e.g. on an OpenRA
   server, in the server list or in the replay browser, they ask the map repository.
 - A session ends after 30 s without a running download. A download whose client takes no data for 30 s gets reset.
-  Downloads break off when the server instance ends, which an independent server does after each game.
+  Downloads break off when the Server object ends, which an independent server does after each game.
 
 ## Relay
 

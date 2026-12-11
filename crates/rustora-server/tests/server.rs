@@ -591,7 +591,7 @@ fn web_transport_pings_go_as_datagrams_in_the_lobby() {
 
 /// SIGTERM ends an independent server like the end of its game: the server closes its WebTransport sessions, so
 /// their clients notice within moments instead of after the QUIC idle timeout of 30 s, and the process exits with 0
-/// instead of starting a new server instance.
+/// instead of starting a new Server object.
 #[cfg(unix)]
 #[test]
 fn termination_signal_closes_web_transport_sessions() {

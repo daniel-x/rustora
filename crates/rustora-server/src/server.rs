@@ -71,7 +71,7 @@ pub enum ServerType {
     SinglePlayer,
     /// A server process that a client starts for a game that others join. It ends with that client.
     Multiplayer,
-    /// A server process that runs on its own and starts a new server instance after each game (`Dedicated` in C#).
+    /// A server process that runs on its own and starts a new Server object after each game (`Dedicated` in C#).
     Independent,
 }
 
@@ -428,7 +428,7 @@ impl SessionHandler for WebTransportEvents {
 }
 
 /// Opens the WebTransport endpoint on the UDP port with the number of the TCP port, or hands the sessions of the
-/// endpoint `previous` of the last server instance to this one. A server without an endpoint still serves TCP clients.
+/// endpoint `previous` of the last Server object to this one. A server without an endpoint still serves TCP clients.
 fn start_web_transport(
     settings: &ServerSettings,
     game_mod: &ServerMod,
@@ -588,7 +588,7 @@ impl Server {
         Server::with_web_transport(settings, game_mod, None)
     }
 
-    /// A server that takes over the WebTransport endpoint `web_transport` of the last instance of an independent
+    /// A server that takes over the WebTransport endpoint `web_transport` of the last Server object of an independent
     /// server, see [`Server::take_web_transport`], so that its relay sessions and asset downloads keep running.
     pub fn with_web_transport(
         mut settings: ServerSettings,
@@ -785,7 +785,7 @@ impl Server {
         }
     }
 
-    /// The WebTransport endpoint of an independent server after [`Server::run`], for the next instance.
+    /// The WebTransport endpoint of an independent server after [`Server::run`], for the next Server object.
     pub fn take_web_transport(&mut self) -> Option<ServerEndpoint> {
         self.web_transport.take()
     }

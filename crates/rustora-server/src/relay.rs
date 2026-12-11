@@ -5,7 +5,7 @@
 //! (`docs/webtransport-protocol.md`). A relay session on the WebTransport path `/relay/<ip>:<port>` gets a TCP
 //! connection to that game server, which carries the session's stream both ways. The relay connects only to public
 //! addresses that the master server lists for the server's mod and version, and it belongs to the process: relayed
-//! games keep running when the server instance that accepted them ends.
+//! games keep running when the Server object that accepted them ends.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};

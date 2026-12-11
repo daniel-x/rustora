@@ -87,7 +87,7 @@ impl AssetProxy {
         }
     }
 
-    /// The proxy of the process for the whitelist, so its limits hold for all server instances.
+    /// The proxy of the process for the whitelist, so its limits hold for all Server objects.
     pub fn shared() -> &'static AssetProxy {
         static PROXY: OnceLock<AssetProxy> = OnceLock::new();
         PROXY.get_or_init(|| {

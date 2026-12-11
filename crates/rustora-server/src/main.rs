@@ -3,7 +3,7 @@
 
 //! The rustora game server, the counterpart of `OpenRA.Server`. It reads the RA mod from the OpenRA engine directory,
 //! by default the one the client finds too, and it uses the support directory of OpenRA by default.
-//! By default it is independent: it runs on its own and starts a new server instance after each game, like a C#
+//! By default it is independent: it runs on its own and starts a new Server object after each game, like a C#
 //! dedicated server. `--dependent` makes it the multiplayer server that a client starts for its game, like
 //! `Game.CreateServer`: it serves one game, and it exits when its standard input closes, which happens when the
 //! client is gone. Single player servers run inside the client.
@@ -23,7 +23,7 @@
 //! (`asset_proxy`).
 //! `--relay` lets web clients join game servers that browsers cannot reach, such as OpenRA servers, through the
 //! server's WebTransport path `/relay/<ip>:<port>`, but only servers that the master server lists (`relay`). The
-//! WebTransport endpoint stays open from one server instance to the next, so relayed games keep running.
+//! WebTransport endpoint stays open from one Server object to the next, so relayed games keep running.
 //! SIGTERM, SIGINT and SIGHUP end the server like the end of a dependent server's game, which closes the WebTransport
 //! sessions, so their clients notice at once; a second signal exits at once.
 
@@ -75,7 +75,7 @@ fn exit_on_stdin_close() {
     });
 }
 
-/// Ends the running server instance on SIGTERM, SIGINT or SIGHUP and sets `terminating`. Without a running instance,
+/// Ends the running Server object on SIGTERM, SIGINT or SIGHUP and sets `terminating`. Without a running Server object,
 /// or on a second signal, the process exits at once.
 fn shut_down_on_signals(running: Arc<Mutex<Option<LocalConnector>>>, terminating: Arc<AtomicBool>) {
     let installed = ctrlc::set_handler(move || {
@@ -198,7 +198,7 @@ fn main() {
             log::logger().flush();
             return;
         }
-        log::info!(target: "server", "Starting a new server instance...");
-        println!("Starting a new server instance...");
+        log::info!(target: "server", "Starting the server for the next game...");
+        println!("Starting the server for the next game...");
     }
 }

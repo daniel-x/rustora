@@ -500,7 +500,7 @@ impl ServerEndpoint {
     }
 }
 
-/// Closes all sessions and waits a moment for them to end, so the next server instance can open the port again.
+/// Closes all sessions and waits a moment for them to end, so the next Server object can open the port again.
 impl Drop for ServerEndpoint {
     fn drop(&mut self) {
         for t in self.tasks.drain(..) {

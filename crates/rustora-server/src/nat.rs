@@ -12,7 +12,7 @@ use igd_next::{Gateway, PortMappingProtocol, SearchOptions, search_gateway};
 const DESCRIPTION: &str = "OpenRA";
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// The time after which the mapping is added again, which renews its lease. A rustora addition: OpenRA maps the port
-/// once per server instance, so a server that waits longer than the lifetime for players is no longer reachable.
+/// once per Server object, so a server that waits longer than the lifetime for players is no longer reachable.
 const RENEW_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 /// A forwarded port that is removed again with [`PortForward::remove`].
