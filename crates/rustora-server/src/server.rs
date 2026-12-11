@@ -40,6 +40,7 @@ use crate::master_server::MasterServerPinger;
 use crate::mod_info::{MAP_STATUS_UNSAFE_CUSTOM_RULES, MapInfo, ServerMod};
 use crate::nat::PortForward;
 use crate::order_buffer::OrderBuffer;
+use crate::relay::Relay;
 use crate::vote_kick::VoteKickTracker;
 use rustora_net::geoip::{self, GeoIp};
 
@@ -118,6 +119,9 @@ pub struct ServerSettings {
     pub web_transport_certificate: Option<(PathBuf, PathBuf)>,
     /// rustora: WebTransport sessions on `/assets` download the files of the asset proxy's whitelist for web clients.
     pub asset_proxy: bool,
+    /// rustora: WebTransport sessions on `/relay/<ip>:<port>` connect web clients to the game servers of the master
+    /// server's list, see `relay`.
+    pub relay: bool,
     /// rustora: a lobby without human players shows the virtual player Dummy to the master server, see `dummy`.
     pub dummy_player: bool,
 }
@@ -158,6 +162,7 @@ impl Default for ServerSettings {
             enable_web_transport: true,
             web_transport_certificate: None,
             asset_proxy: false,
+            relay: false,
             dummy_player: false,
         }
     }
@@ -382,6 +387,7 @@ struct WebTransportEvents {
     /// The server's start, for the arrival time of datagrams.
     start: Instant,
     asset_proxy: bool,
+    relay: Option<&'static Relay>,
 }
 
 impl SessionHandler for WebTransportEvents {
@@ -415,11 +421,41 @@ impl SessionHandler for WebTransportEvents {
             map_files::deny(response);
         }
     }
+
+    fn open_relay(&self, remote: SocketAddr, target: &str) -> Result<Box<dyn ByteStream>, webtransport::RelayRefusal> {
+        self.relay.ok_or(webtransport::RelayRefusal::Denied)?.open(remote, target)
+    }
 }
 
-/// Opens the WebTransport endpoint on the UDP port with the number of the TCP port. A server without it still serves
-/// TCP clients.
-fn start_web_transport(settings: &ServerSettings, events: Sender<Event>, start: Instant) -> Option<ServerEndpoint> {
+/// Opens the WebTransport endpoint on the UDP port with the number of the TCP port, or hands the sessions of the
+/// endpoint `previous` of the last server instance to this one. A server without an endpoint still serves TCP clients.
+fn start_web_transport(
+    settings: &ServerSettings,
+    game_mod: &ServerMod,
+    events: Sender<Event>,
+    start: Instant,
+    previous: Option<ServerEndpoint>,
+) -> Option<ServerEndpoint> {
+    let manifest = &game_mod.data.manifest;
+    let version = &manifest.metadata.version;
+    let relay = settings.relay.then(|| {
+        Relay::shared(&rustora_net::game_server::server_list_url(
+            rustora_net::web::SERVER_LIST_URL,
+            version,
+            &manifest.id,
+            version,
+        ))
+    });
+    let handler = Arc::new(WebTransportEvents {
+        events,
+        start,
+        asset_proxy: settings.asset_proxy,
+        relay,
+    });
+    if let Some(endpoint) = previous {
+        endpoint.set_handler(handler);
+        return Some(endpoint);
+    }
     let certificate = match &settings.web_transport_certificate {
         Some((certificate, key)) => webtransport::Certificate::Files {
             certificate: certificate.clone(),
@@ -427,15 +463,7 @@ fn start_web_transport(settings: &ServerSettings, events: Sender<Event>, start: 
         },
         None => webtransport::Certificate::SelfSigned,
     };
-    match ServerEndpoint::start(
-        settings.listen_port,
-        certificate,
-        Arc::new(WebTransportEvents {
-            events,
-            start,
-            asset_proxy: settings.asset_proxy,
-        }),
-    ) {
+    match ServerEndpoint::start(settings.listen_port, certificate, handler) {
         Ok(endpoint) => {
             log::info!(target: "server", "WebTransport on UDP port {}", settings.listen_port);
             Some(endpoint)
@@ -556,7 +584,17 @@ fn is_forwardable(from: i32, frame: i32, data: &[u8]) -> bool {
 
 impl Server {
     /// Opens the listeners and selects the initial map, like the constructor and `LobbyCommands.ServerStarted`.
-    pub fn new(mut settings: ServerSettings, mut game_mod: ServerMod) -> Result<Server, String> {
+    pub fn new(settings: ServerSettings, game_mod: ServerMod) -> Result<Server, String> {
+        Server::with_web_transport(settings, game_mod, None)
+    }
+
+    /// A server that takes over the WebTransport endpoint `web_transport` of the last instance of an independent
+    /// server, see [`Server::take_web_transport`], so that its relay sessions and asset downloads keep running.
+    pub fn with_web_transport(
+        mut settings: ServerSettings,
+        mut game_mod: ServerMod,
+        web_transport: Option<ServerEndpoint>,
+    ) -> Result<Server, String> {
         let (events_tx, events_rx) = channel();
         let accepting = Arc::new(AtomicBool::new(true));
         let mut listener_threads = Vec::new();
@@ -635,7 +673,7 @@ impl Server {
         let master_server = MasterServerPinger::start(&mut random, is_multiplayer);
         let start = Instant::now();
         let web_transport = (is_multiplayer && settings.enable_web_transport)
-            .then(|| start_web_transport(&settings, events_tx.clone(), start))
+            .then(|| start_web_transport(&settings, &game_mod, events_tx.clone(), start, web_transport))
             .flatten();
         let port_forward = if settings.discover_nat_devices && is_multiplayer {
             PortForward::try_forward(settings.listen_port, settings.nat_port_mapping_lifetime, web_transport.is_some())
@@ -742,7 +780,14 @@ impl Server {
             c.dispose();
         }
         self.conns.clear();
-        self.web_transport = None;
+        if self.settings.server_type != ServerType::Independent {
+            self.web_transport = None;
+        }
+    }
+
+    /// The WebTransport endpoint of an independent server after [`Server::run`], for the next instance.
+    pub fn take_web_transport(&mut self) -> Option<ServerEndpoint> {
+        self.web_transport.take()
     }
 
     /// The last frame for which all clients have sent their orders. A WebTransport client gets a batch when it grows.

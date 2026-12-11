@@ -80,6 +80,27 @@ later clients get the file from memory. A failed download leaves the memory. The
 - A session ends after 30 s without a running download. A download whose client takes no data for 30 s gets reset.
   Downloads break off when the server instance ends, which an independent server does after each game.
 
+## Relay
+
+A server started with `--relay` lets web clients join game servers that browsers cannot reach, e.g. OpenRA servers,
+which only speak TCP. The code is `crates/rustora-server/src/relay.rs`.
+
+- URL: `https://<host>:<port>/relay/<ip>:<port>`, same port and certificate as the game sessions, where `<ip>:<port>`
+  is the game server's address as the master server lists it (IPv6 in brackets).
+- The server relays only to a public address that the master server's list for its own mod and version has. It
+  fetches the list at most every 10 s and uses it for up to 60 s. It relays at most 4 sessions per client address and
+  200 in all.
+- The server answers the session request with 403 when it does not relay to the address, 429 when there are too
+  many relays and 404 when the game server does not accept the TCP connection within 5 s. Otherwise it accepts the
+  session, and the client opens one bidirectional stream within 10 s.
+- The stream carries the game server's TCP byte stream both ways, unchanged. The relay drops datagrams, so the
+  client plays the whole game over the stream, like a TCP client, and answers the pings on the stream. When either
+  side ends, the relay ends the other.
+- Relay sessions belong to the server process. An independent server keeps its WebTransport endpoint open from one
+  game to the next, so relayed games keep running when the server's own game ends.
+- The game server sees the relay's address as the client's address.
+- The browser client sends map queries and downloads of a relayed game to the map repository.
+
 ## Pings
 
 The server pings each client once a second to measure its latency, like an OpenRA server. On TCP the pings use the

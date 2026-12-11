@@ -16,5 +16,6 @@ pub mod master_server;
 pub mod mod_info;
 pub mod nat;
 pub mod order_buffer;
+pub mod relay;
 pub mod server;
 pub mod vote_kick;

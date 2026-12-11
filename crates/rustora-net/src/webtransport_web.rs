@@ -48,13 +48,29 @@ fn page() -> Option<Rc<dyn Page>> {
 /// Opens a game session with the server at `host` and `port` (the URL `https://host:port/`). Returns `None` if the
 /// page offers no sessions.
 pub fn open(host: &str, port: u16, certificate_hash: Option<&str>, events: Box<dyn FnMut(Event)>) -> Option<(PageStream, DatagramLink)> {
+    open_path(host, port, "/", certificate_hash, events)
+}
+
+/// Opens a relay session with the server at `host` and `port` that carries the stream of the game server at `target`
+/// (`host:port`) on [`RELAY_PATH`]. Returns `None` if the page offers no sessions.
+pub fn open_relay(host: &str, port: u16, target: &str, events: Box<dyn FnMut(Event)>) -> Option<PageStream> {
+    open_path(host, port, &format!("{RELAY_PATH}{target}"), None, events).map(|(stream, _)| stream)
+}
+
+fn open_path(
+    host: &str,
+    port: u16,
+    path: &str,
+    certificate_hash: Option<&str>,
+    events: Box<dyn FnMut(Event)>,
+) -> Option<(PageStream, DatagramLink)> {
     let page = page()?;
     let host = if host.contains(':') {
         format!("[{host}]")
     } else {
         host.to_string()
     };
-    let session = page.open(&format!("https://{host}:{port}/"), certificate_hash, events);
+    let session = page.open(&format!("https://{host}:{port}{path}"), certificate_hash, events);
     Some((PageStream { session }, DatagramLink { session: Some(session) }))
 }
 
@@ -103,6 +119,13 @@ pub fn browser_reachable(address: &str) -> bool {
         .rsplit_once(':')
         .is_some_and(|(host, _)| BROWSER_REACHABLE_HOSTS.contains(&host))
 }
+
+/// The servers (`host:port`) that relay the game protocol to game servers that a browser cannot reach, tried in order.
+/// They relay only to servers that the master server lists.
+pub const RELAY_SERVERS: &[&str] = &["91.99.233.204:443"];
+
+/// The path prefix of relay sessions: `/relay/<host>:<port>`.
+pub const RELAY_PATH: &str = "/relay/";
 
 /// The path of the sessions for asset downloads. Sessions on any other path carry the game protocol.
 pub const ASSET_PATH: &str = "/assets";

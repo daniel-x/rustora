@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use wtransport::endpoint::endpoint_side::Server;
@@ -39,6 +39,9 @@ const READ_BUFFER: usize = 16384;
 const DATAGRAM_SEND_BUFFER: usize = 8192;
 /// The path of the sessions for asset downloads. Sessions on any other path carry the game protocol.
 pub const ASSET_PATH: &str = "/assets";
+/// The path prefix of relay sessions: `/relay/<host>:<port>` asks the server to connect the session's stream to the
+/// game server at `<host>:<port>` over TCP.
+pub const RELAY_PATH: &str = "/relay/";
 /// The longest request on a stream of an asset session.
 const MAX_ASSET_REQUEST: usize = 1024;
 /// How many written chunks of an asset response wait at most for the stream, which blocks further writes.
@@ -175,6 +178,23 @@ pub trait SessionHandler: Send + Sync + 'static {
     /// A stream of an asset session: the request text from `remote` and the writer of the response. It runs on the
     /// runtime, so it hands blocking work to a thread of its own.
     fn asset_request(&self, _remote: SocketAddr, _request: String, _response: AssetResponse) {}
+
+    /// Opens the upstream connection of a relay session from `remote` to `target`, the text after [`RELAY_PATH`].
+    /// It runs on a blocking thread of the runtime, so it may wait for the network.
+    fn open_relay(&self, _remote: SocketAddr, _target: &str) -> Result<Box<dyn ByteStream>, RelayRefusal> {
+        Err(RelayRefusal::Denied)
+    }
+}
+
+/// Why a server does not relay a session; it answers the session request with the HTTP status in brackets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayRefusal {
+    /// The target is not allowed, or the server relays nothing (403).
+    Denied,
+    /// The client or the server has too many relays (429).
+    Busy,
+    /// The target did not accept the connection (404).
+    Unreachable,
 }
 
 /// The response side of an asset request stream. A write blocks while the stream is behind, so the response never
@@ -293,13 +313,63 @@ fn pinned_hash(certificate: &Certificate, identity: &Identity) -> Option<String>
     }
 }
 
+/// Copies `from` to `to` until `from` ends or a write fails, then closes both.
+fn copy_until_end(mut from: Box<dyn ByteStream>, mut to: Box<dyn ByteStream>) {
+    let _ = std::io::copy(&mut from, &mut to);
+    to.shutdown_stream();
+    from.shutdown_stream();
+}
+
+/// Connects `a` and `b` both ways on two threads, until either ends.
+fn splice(a: Box<dyn ByteStream>, b: Box<dyn ByteStream>) -> std::io::Result<()> {
+    let (a2, b2) = (a.try_clone_stream()?, b.try_clone_stream()?);
+    std::thread::Builder::new()
+        .name("Relay up".into())
+        .spawn(move || copy_until_end(a, b2))?;
+    std::thread::Builder::new()
+        .name("Relay down".into())
+        .spawn(move || copy_until_end(b, a2))?;
+    Ok(())
+}
+
+/// Serves a relay session to `target`: opens the upstream connection through `handler`, accepts the session and
+/// connects its stream to the upstream connection. Datagrams of the session are dropped.
+async fn serve_relay(request: wtransport::endpoint::SessionRequest, remote: SocketAddr, target: String, handler: Arc<dyn SessionHandler>) {
+    let opened = tokio::task::spawn_blocking(move || handler.open_relay(remote, &target)).await;
+    let upstream = match opened {
+        Ok(Ok(upstream)) => upstream,
+        Ok(Err(RelayRefusal::Busy)) => return request.too_many_requests().await,
+        Ok(Err(RelayRefusal::Unreachable)) => return request.not_found().await,
+        Ok(Err(RelayRefusal::Denied)) | Err(_) => return request.forbidden().await,
+    };
+    let Ok(connection) = request.accept().await else {
+        upstream.shutdown_stream();
+        return;
+    };
+    let Ok(Ok((send, recv))) = tokio::time::timeout(STREAM_TIMEOUT, connection.accept_bi()).await else {
+        upstream.shutdown_stream();
+        connection.close(0u32.into(), b"no stream");
+        return;
+    };
+    let spliced = bridge(connection.clone(), send, recv, |_| {}).and_then(|stream| splice(Box::new(stream), upstream));
+    if let Err(e) = spliced {
+        log::warn!(target: "server", "Relay session from {remote} failed: {e}");
+        connection.close(0u32.into(), b"");
+    }
+}
+
 /// Accepts one session from any origin, so that web clients from other sites can connect. A session on
-/// [`ASSET_PATH`] serves asset requests, any other waits for its stream of the game protocol.
+/// [`ASSET_PATH`] serves asset requests, one on [`RELAY_PATH`] is a relay, any other waits for its stream of the game
+/// protocol.
 async fn accept_session(incoming: wtransport::endpoint::IncomingSession, id: u64, handler: Arc<dyn SessionHandler>) {
     let Ok(request) = incoming.await else {
         return;
     };
     let remote = canonical(request.remote_address());
+    if let Some(target) = request.path().strip_prefix(RELAY_PATH).map(str::to_string) {
+        serve_relay(request, remote, target, handler).await;
+        return;
+    }
     let assets = request.path() == ASSET_PATH;
     if assets && !handler.serves_assets() {
         request.not_found().await;
@@ -342,6 +412,7 @@ fn canonical(remote: SocketAddr) -> SocketAddr {
 /// The WebTransport side of a server: accepts sessions on the UDP port with the number of the TCP port.
 pub struct ServerEndpoint {
     endpoint: Arc<Endpoint<Server>>,
+    handler: Arc<RwLock<Arc<dyn SessionHandler>>>,
     hash: Arc<Mutex<Option<String>>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -355,11 +426,14 @@ impl ServerEndpoint {
         let hash = Arc::new(Mutex::new(pinned_hash(&certificate, &identity)));
         let next_id = Arc::new(AtomicU64::new(1));
         let accepting = endpoint.clone();
+        let handler = Arc::new(RwLock::new(handler));
+        let current = handler.clone();
         let mut tasks = vec![runtime().spawn(async move {
             loop {
                 let incoming = accepting.accept().await;
                 let id = next_id.fetch_add(1, Ordering::Relaxed);
-                tokio::spawn(accept_session(incoming, id, handler.clone()));
+                let handler = current.read().unwrap_or_else(|e| e.into_inner()).clone();
+                tokio::spawn(accept_session(incoming, id, handler));
             }
         })];
         if let Certificate::Files { certificate: chain, key } = &certificate {
@@ -402,7 +476,17 @@ impl ServerEndpoint {
                 }
             }));
         }
-        Ok(ServerEndpoint { endpoint, hash, tasks })
+        Ok(ServerEndpoint {
+            endpoint,
+            handler,
+            hash,
+            tasks,
+        })
+    }
+
+    /// Hands the sessions that start from now on to `handler`. Running sessions keep their handler.
+    pub fn set_handler(&self, handler: Arc<dyn SessionHandler>) {
+        *self.handler.write().unwrap_or_else(|e| e.into_inner()) = handler;
     }
 
     /// The UDP port of the endpoint.
@@ -492,8 +576,20 @@ pub fn connect(
     timeout: Duration,
     on_datagram: impl Fn(Vec<u8>) + Send + 'static,
 ) -> Result<Session, String> {
+    connect_path(host, port, "/", certificate_hash, timeout, on_datagram)
+}
+
+/// [`connect`] with the session on `path`.
+fn connect_path(
+    host: &str,
+    port: u16,
+    path: &str,
+    certificate_hash: Option<&str>,
+    timeout: Duration,
+    on_datagram: impl Fn(Vec<u8>) + Send + 'static,
+) -> Result<Session, String> {
     let config = client_config(certificate_hash)?;
-    let url = session_url(host, port, "/");
+    let url = session_url(host, port, path);
     let _guard = runtime().enter();
     runtime().block_on(async move {
         let established = async {
@@ -574,5 +670,49 @@ mod tests {
         let wrong = "00".repeat(32);
         assert!(connect("127.0.0.1", port, Some(&wrong), Duration::from_secs(5), |_| {}).is_err());
         assert!(request_asset("127.0.0.1", port, Some(&hash), "https://example.com/", Duration::from_secs(5)).is_err());
+    }
+
+    /// Relays to the one address it allows.
+    struct Relaying(String);
+
+    impl SessionHandler for Relaying {
+        fn session(&self, _id: u64, _session: Session) {}
+        fn datagram(&self, _id: u64, _data: Vec<u8>) {}
+        fn open_relay(&self, _remote: SocketAddr, target: &str) -> Result<Box<dyn ByteStream>, RelayRefusal> {
+            if target != self.0 {
+                return Err(RelayRefusal::Denied);
+            }
+            std::net::TcpStream::connect(target)
+                .map(|s| Box::new(s) as Box<dyn ByteStream>)
+                .map_err(|_| RelayRefusal::Unreachable)
+        }
+    }
+
+    #[test]
+    fn a_relay_session_carries_the_stream_to_an_allowed_tcp_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = listener.local_addr().unwrap().to_string();
+        let handler = Arc::new(Relaying(target.clone()));
+        let endpoint = ServerEndpoint::start(0, Certificate::SelfSigned, handler).unwrap();
+        let port = endpoint.local_port().unwrap();
+        let hash = endpoint.certificate_hash().unwrap();
+        let timeout = Duration::from_secs(5);
+        let relay = |target: &str| connect_path("127.0.0.1", port, &format!("{RELAY_PATH}{target}"), Some(&hash), timeout, |_| {});
+        let mut client = relay(&target).unwrap();
+        client.stream.write_all(b"hello").unwrap();
+        let (mut upstream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 5];
+        upstream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hello");
+        upstream.write_all(b"world").unwrap();
+        client.stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"world");
+        drop(upstream);
+        assert_eq!(client.stream.read(&mut buf).unwrap(), 0);
+        assert!(relay("127.0.0.1:9").is_err());
+        let (sessions, _) = channel();
+        let (datagrams, _) = channel();
+        endpoint.set_handler(Arc::new(Handler(Mutex::new(sessions), Mutex::new(datagrams))));
+        assert!(relay(&target).is_err());
     }
 }

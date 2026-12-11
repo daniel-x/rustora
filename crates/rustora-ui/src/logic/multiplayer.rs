@@ -260,11 +260,6 @@ impl ServerList {
             self.status.set(SearchStatus::Failed);
             return;
         };
-        #[cfg(target_arch = "wasm32")]
-        let games: Vec<GameServer> = games
-            .into_iter()
-            .filter(|g| g.address.as_deref().is_some_and(rustora_net::webtransport::browser_reachable))
-            .collect();
         let entries: Vec<Rc<ServerEntry>> = games.into_iter().map(|g| Rc::new(ServerEntry::new(ui, g))).collect();
         let (rows, next) = self.load_game_rows(ui, &entries, previous.as_deref());
         if rows.is_empty() {

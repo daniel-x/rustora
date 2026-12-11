@@ -21,6 +21,9 @@
 //! say `hf!` and leave.
 //! `--asset-proxy` lets web clients download the game content through the server's WebTransport path `/assets`
 //! (`asset_proxy`).
+//! `--relay` lets web clients join game servers that browsers cannot reach, such as OpenRA servers, through the
+//! server's WebTransport path `/relay/<ip>:<port>`, but only servers that the master server lists (`relay`). The
+//! WebTransport endpoint stays open from one server instance to the next, so relayed games keep running.
 //! SIGTERM, SIGINT and SIGHUP end the server like the end of a dependent server's game, which closes the WebTransport
 //! sessions, so their clients notice at once; a second signal exits at once.
 
@@ -42,7 +45,7 @@ fn usage(problem: &str) -> ! {
          [--name <text>] [--password <text>] [--seed <int>] [--dependent] \
          [--enable-singleplayer] [--enable-sync-reports] [--disable-geoip] [--advertise-online] [--discover-nat-devices] [--require-authentication] [--profile-whitelist <id,id>] \
          [--profile-blacklist <id,id>] [--player-profile-url <url>] [--server-advertise-url <url>] \
-         [--idle-timeout <seconds>] [--dummy-player] [--disable-web-transport] [--web-transport-certificate <pem> --web-transport-key <pem>] [--asset-proxy]"
+         [--idle-timeout <seconds>] [--dummy-player] [--disable-web-transport] [--web-transport-certificate <pem> --web-transport-key <pem>] [--asset-proxy] [--relay]"
     );
     std::process::exit(2);
 }
@@ -144,6 +147,7 @@ fn main() {
             "--web-transport-certificate" => certificate = Some(PathBuf::from(value())),
             "--web-transport-key" => key = Some(PathBuf::from(value())),
             "--asset-proxy" => settings.asset_proxy = true,
+            "--relay" => settings.relay = true,
             _ => usage(&format!("unknown argument {a}")),
         }
     }
@@ -172,15 +176,17 @@ fn main() {
     let running = Arc::new(Mutex::new(None));
     let terminating = Arc::new(AtomicBool::new(false));
     shut_down_on_signals(running.clone(), terminating.clone());
+    let mut web_transport = None;
     loop {
         let result = ServerMod::load(&engine, &support, &mod_id, &std::mem::take(&mut map_packages))
-            .and_then(|game_mod| Server::new(settings.clone(), game_mod))
+            .and_then(|game_mod| Server::with_web_transport(settings.clone(), game_mod, web_transport.take()))
             .map(|mut server| {
                 settings.listen_port = server.settings.listen_port;
                 *running.lock().unwrap_or_else(|e| e.into_inner()) = Some(server.local_connector());
                 announce_port(settings.listen_port);
                 server.run();
                 *running.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                web_transport = server.take_web_transport();
             });
         if let Err(e) = result {
             log::error!(target: "server", "server failed: {e}");
