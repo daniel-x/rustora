@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) The rustora authors. Ported from OpenRA, Copyright (c) The OpenRA Developers and Contributors.
 
-//! Port of `MapChooserLogic.cs`. With the map pool of the server, the chooser shows only the Remote tab: the maps of
-//! the pool, also those that the client does not have, whose details come from the server or the map repository.
+//! Port of `MapChooserLogic.cs`. With the map pool of the server, the Remote tab shows the maps of the pool, also
+//! those that the client does not have, whose details come from the server or the map repository. Unlike in OpenRA,
+//! which then shows only the Remote tab, the tabs of the local maps stay.
 
 use rustora_core::hash::HashMap;
 use std::cell::{Cell, RefCell};
@@ -314,13 +315,11 @@ impl Chooser {
         let tab_button = ui.child(self.widget, button);
         let this = self.clone();
         ui.button(tab_button).is_highlighted = Some(Rc::new(move || this.current_tab.get() == tab));
-        if self.remote_map_pool.is_some() {
-            let is_remote = tab == MapClassification::Remote;
-            ui.set_visible_fn(tab_button, move || is_remote);
-        } else {
-            let this = self.clone();
-            ui.set_visible_fn(tab_button, move || this.tab_maps.borrow().get(&tab).is_some_and(|m| !m.is_empty()));
-        }
+        let this = self.clone();
+        ui.set_visible_fn(tab_button, move || {
+            let pool = tab == MapClassification::Remote && this.remote_map_pool.is_some();
+            pool || this.tab_maps.borrow().get(&tab).is_some_and(|m| !m.is_empty())
+        });
         let this = self.clone();
         ui.button(tab_button).on_click = Some(Rc::new(move |ui| {
             this.current_tab.set(tab);
@@ -546,8 +545,18 @@ pub fn create(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<RefCell<dy
         .get(&initial_tab)
         .and_then(|m| m.first().map(|p| p.uid.clone()));
     if this.remote_map_pool.is_some() {
-        this.current_tab.set(MapClassification::Remote);
-        *this.selected_uid.borrow_mut() = initial_map.unwrap_or_default();
+        let selected = initial_map.unwrap_or_default();
+        let tab = [MapClassification::System, MapClassification::User, MapClassification::Remote]
+            .into_iter()
+            .find(|tab| {
+                this.tab_maps
+                    .borrow()
+                    .get(tab)
+                    .is_some_and(|maps| maps.iter().any(|m| m.uid == selected))
+            })
+            .unwrap_or(MapClassification::Remote);
+        this.current_tab.set(tab);
+        *this.selected_uid.borrow_mut() = selected;
     } else if let (None, Some(first)) = (&initial_map, first_of_initial) {
         *this.selected_uid.borrow_mut() = cache.borrow().choose_initial_map(Some(&first), &mut cosmetic_random);
         this.current_tab.set(initial_tab);
