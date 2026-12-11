@@ -14,11 +14,11 @@ name="rustora-${version:-dev}-linux-$arch"
 target="$arch-unknown-linux-gnu"
 command -v cargo-zigbuild > /dev/null || { echo "cargo-zigbuild and zig are needed, see the usage" >&2; exit 1; }
 cargo zigbuild --profile dist --manifest-path "$root/Cargo.toml" --target "$target.${GLIBC_VERSION:-2.28}" \
-  -p rustora -p rustora-server
+  -p rustora-pc -p rustora-server
 stage="$out/$name"
 rm -rf "$stage"
 mkdir -p "$stage"
-for b in rustora rustora-server; do
+for b in rustora-pc rustora-server; do
   install -m 755 "$root/target/$target/dist/$b" "$stage/"
   strip "$stage/$b"
 done

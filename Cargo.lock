@@ -2881,26 +2881,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustora"
-version = "0.1.16"
-dependencies = [
- "image-webp",
- "mimalloc",
- "rustora-app",
- "rustora-client",
- "rustora-core",
- "rustora-engine",
- "rustora-fs",
- "rustora-game",
- "rustora-launch",
- "rustora-mods-common",
- "rustora-net",
- "rustora-render",
- "rustora-ui",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "rustora-app"
 version = "0.1.16"
 dependencies = [
@@ -3085,6 +3065,26 @@ dependencies = [
  "webpki-roots",
  "wtransport",
  "zip",
+]
+
+[[package]]
+name = "rustora-pc"
+version = "0.1.16"
+dependencies = [
+ "image-webp",
+ "mimalloc",
+ "rustora-app",
+ "rustora-client",
+ "rustora-core",
+ "rustora-engine",
+ "rustora-fs",
+ "rustora-game",
+ "rustora-launch",
+ "rustora-mods-common",
+ "rustora-net",
+ "rustora-render",
+ "rustora-ui",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

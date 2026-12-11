@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) The rustora authors.
 
-//! rustora client. `rustora` opens the main menu with the default directories; see [`HELP`] for the arguments.
+//! rustora-pc, the game client for PCs. `rustora-pc` opens the main menu with the default directories; see [`HELP`]
+//! for the arguments.
 //! On Windows it is a GUI program without a console window of its own.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -20,15 +21,15 @@ use rustora_render::{Camera, Renderer};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// The synopsis of `rustora --help`.
+/// The synopsis of `rustora-pc --help`.
 const HELP: &str = "\
-rustora - an OpenRA compatible Red Alert game
+rustora-pc - an OpenRA compatible Red Alert game
 
 Usage:
-  rustora [options] [<host>:<port>] [Section.Field=value]...
-  rustora --headless <command> [arguments]...
+  rustora-pc [options] [<host>:<port>] [Section.Field=value]...
+  rustora-pc --headless <command> [arguments]...
 
-Without arguments rustora opens the main menu. It finds the game data next to the executable, in
+Without arguments rustora-pc opens the main menu. It finds the game data next to the executable, in
 an installed layout, or in an OpenRA source tree beside a source checkout. It uses the support
 directory of OpenRA, so content and settings of an OpenRA installation are found, and it offers
 the content download when the game files are missing.
@@ -49,7 +50,7 @@ Options:
   --click <x>,<y>        a click for --menu-screenshot, repeatable
   --replay <file>        plays back an .orarep replay file
   --from-save <file>     starts the --replay from this state snapshot of it, as written by
-                         rustora --headless verify-replay --save-every-ticks
+                         rustora-pc --headless verify-replay --save-every-ticks
   --bench-ticks <n>      once the first game or replay runs, plays n world ticks as fast as possible
                          without vsync, prints a BENCH line with the wall and CPU times, the frame
                          times of both threads and their busy times, and quits;
@@ -67,7 +68,7 @@ Options:
                          mouse wheel zooms, space pauses, + and - change the speed, Tab cycles
                          the shroud of each player, Escape quits
   --headless             runs a command without window, graphics or sound; see
-                         rustora --headless --help
+                         rustora-pc --headless --help
   -h, --help             shows this help
 
 Replay screenshot options:
@@ -107,7 +108,7 @@ struct Args {
 }
 
 fn usage(problem: &str) -> ! {
-    eprintln!("{problem}. See rustora --help.");
+    eprintln!("{problem}. See rustora-pc --help.");
     std::process::exit(2);
 }
 
@@ -200,7 +201,7 @@ fn engine_dir(explicit: Option<PathBuf>) -> PathBuf {
         None => {
             eprintln!(
                 "No RA mod data (mods/ra/mod.yaml) found next to the executable, in ../share/rustora, in \
-                 ../Resources, or in a directory beside the executable's parent directories. Run rustora from an \
+                 ../Resources, or in a directory beside the executable's parent directories. Run rustora-pc from an \
                  unpacked release archive, or pass --engine-dir <dir> with the mods of an OpenRA release-20250330 \
                  source tree."
             );

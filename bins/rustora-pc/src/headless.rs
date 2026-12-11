@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) The rustora authors. Ported from OpenRA, Copyright (c) The OpenRA Developers and Contributors.
 
-//! `rustora --headless <command> ...`: replay verification and test games without window, graphics or sound.
+//! `rustora-pc --headless <command> ...`: replay verification and test games without window, graphics or sound.
 //! [`HELP`] lists the commands.
 
 use rustora_core::hash::HashMap;
@@ -183,7 +183,7 @@ fn read_sync_dump(path: &str) -> rustora_core::hash::HashMap<i32, String> {
 fn skirmish(args: &[String]) {
     use rustora_launch::skirmish::{SkirmishDriver, parse_bots, skirmish_session};
     let [engine, support, map, bots, ticks, seed] = &args[2..8] else {
-        panic!("usage: rustora --headless skirmish <engine-dir> <support-dir> <map> <bots> <ticks> <seed> [sync-out] [cs-sync-dump]")
+        panic!("usage: rustora-pc --headless skirmish <engine-dir> <support-dir> <map> <bots> <ticks> <seed> [sync-out] [cs-sync-dump]")
     };
     let engine = PathBuf::from(engine);
     let (ticks, seed): (i32, i32) = (ticks.parse().expect("ticks"), seed.parse().expect("seed"));
@@ -270,7 +270,7 @@ fn join(args: &[String]) {
     use rustora_launch::skirmish::{SkirmishDriver, parse_bots};
     let [engine, support, address, ticks] = &args[2..6] else {
         panic!(
-            "usage: rustora --headless join <engine-dir> <support-dir> <host:port> <ticks> [--bots <spec>] [--wait-clients <n>] [--sync-out <path>] [--name <text>] [--save-at <tick>:<name>] [--load-game <name>]"
+            "usage: rustora-pc --headless join <engine-dir> <support-dir> <host:port> <ticks> [--bots <spec>] [--wait-clients <n>] [--sync-out <path>] [--name <text>] [--save-at <tick>:<name>] [--load-game <name>]"
         )
     };
     let engine = PathBuf::from(engine);
@@ -372,21 +372,21 @@ fn server_list(version: &str) {
     games.iter().take(5).for_each(print_game);
 }
 
-/// The synopsis of `rustora --headless --help`.
+/// The synopsis of `rustora-pc --headless --help`.
 const HELP: &str = "\
-rustora --headless - replay verification and test games without window, graphics or sound
+rustora-pc --headless - replay verification and test games without window, graphics or sound
 
 Usage:
-  rustora --headless verify-replay <engine-dir> <support-dir> <replay> [sync-dump] [save options]
-  rustora --headless verify-save <engine-dir> <support-dir> <replay> <tick> [ticks]
-  rustora --headless world <engine-dir> <support-dir> <replay> [tick] [--from-save <file>]
-  rustora --headless verify-bots <engine-dir> <support-dir> <replay> <order-dump> [sync-dump]
-  rustora --headless skirmish <engine-dir> <support-dir> <map> <bots> <ticks> <seed> [sync-out] [cs-sync-dump]
-  rustora --headless join <engine-dir> <support-dir> <host:port> <ticks> [join options]
-  rustora --headless map-uid <engine-dir> <map>
-  rustora --headless lan-probe <seconds> [host:port]
-  rustora --headless server-list <mod-version>
-  rustora --headless --help
+  rustora-pc --headless verify-replay <engine-dir> <support-dir> <replay> [sync-dump] [save options]
+  rustora-pc --headless verify-save <engine-dir> <support-dir> <replay> <tick> [ticks]
+  rustora-pc --headless world <engine-dir> <support-dir> <replay> [tick] [--from-save <file>]
+  rustora-pc --headless verify-bots <engine-dir> <support-dir> <replay> <order-dump> [sync-dump]
+  rustora-pc --headless skirmish <engine-dir> <support-dir> <map> <bots> <ticks> <seed> [sync-out] [cs-sync-dump]
+  rustora-pc --headless join <engine-dir> <support-dir> <host:port> <ticks> [join options]
+  rustora-pc --headless map-uid <engine-dir> <map>
+  rustora-pc --headless lan-probe <seconds> [host:port]
+  rustora-pc --headless server-list <mod-version>
+  rustora-pc --headless --help
 
 Commands:
   verify-replay  Replays a recorded game, compares its recorded sync hashes and, with a sync dump of

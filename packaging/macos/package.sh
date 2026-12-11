@@ -12,12 +12,12 @@ name="rustora-${version:-dev}-macos"
 # The bundle version is numeric: a development build 0.1.4-dev.g<commit> counts as 0.1.4.
 bundle_version="${version%%-*}"
 for t in x86_64-apple-darwin aarch64-apple-darwin; do
-  cargo build --profile dist --manifest-path "$root/Cargo.toml" --target "$t" -p rustora -p rustora-server
+  cargo build --profile dist --manifest-path "$root/Cargo.toml" --target "$t" -p rustora-pc -p rustora-server
 done
 app="$out/$name/Rustora.app"
 rm -rf "$out/$name"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-for b in rustora rustora-server; do
+for b in rustora-pc rustora-server; do
   lipo -create -output "$app/Contents/MacOS/$b" \
     "$root/target/x86_64-apple-darwin/dist/$b" "$root/target/aarch64-apple-darwin/dist/$b"
 done
@@ -35,7 +35,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>CFBundleExecutable</key><string>rustora</string>
+	<key>CFBundleExecutable</key><string>rustora-pc</string>
 	<key>CFBundleIdentifier</key><string>io.github.rustora</string>
 	<key>CFBundleName</key><string>Rustora</string>
 	<key>CFBundlePackageType</key><string>APPL</string>

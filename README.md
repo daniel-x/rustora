@@ -63,7 +63,7 @@ Take-aways:
   Wayland, and a Vulkan or OpenGL driver. Sound needs ALSA (`libasound2`), which practically every desktop
   has; without it the game runs silently.
 
-Unpack the archive and start `rustora` (`rustora.exe` on Windows, `Rustora.app` on macOS). On Linux x86_64, the
+Unpack the archive and start `rustora-pc` (`rustora-pc.exe` on Windows, `Rustora.app` on macOS). On Linux x86_64, the
 AppImage `rustora-<version>-linux-x86_64.AppImage` needs no unpacking: make it executable and start it. It needs
 FUSE (the `fusermount3` or `fusermount` command); without FUSE, start it with `--appimage-extract-and-run`. The
 AppImage starts the server with `--server` as its first argument. On the first
@@ -71,7 +71,7 @@ start the game asks for the content of the original Red Alert: **Quick Install**
 of the 2008 freeware release, without music and videos, then 36 MB of OpenRA assets (sprites, sounds and chrome
 that derive from the original games and that rustora does not ship, see `ASSETS.md`) from the OpenRA source
 archive on GitHub, and opens the main menu when it is done. **Advanced Install** also copies the music and videos
-from an original game disc or installation. `rustora Game.Mod=cnc` starts Tiberian Dawn, with its own content.
+from an original game disc or installation. `rustora-pc Game.Mod=cnc` starts Tiberian Dawn, with its own content.
 
 The packages are not signed by a known developer, so Windows and macOS warn on the first start:
 
@@ -91,7 +91,7 @@ cargo build --release
 
 ## Running
 
-`rustora` opens the main menu like the OpenRA launcher; `rustora <host>:<port>` joins a server. The mod
+`rustora-pc` opens the main menu like the OpenRA launcher; `rustora-pc <host>:<port>` joins a server. The mod
 data is looked up next to the executable, in `../share/rustora`, in `../Resources` (macOS app bundle), or,
 for a build in a source checkout, in a directory beside the executable's parent directories, which finds
 `data/`; `--engine-dir <dir>` overrides it. Settings, content, maps and the key of the OpenRA forum account
@@ -99,15 +99,15 @@ for a build in a source checkout, in a directory beside the executable's parent 
 directory next to the mod data if one exists; `--support-dir <dir>` overrides it. The files rustora
 writes for itself, logs, exception reports, replays and saves, go to `rustora` in that directory, for
 example `~/.config/openra/rustora`.
-`Section.Field=value` arguments override settings. `rustora --help` lists all options.
+`Section.Field=value` arguments override settings. `rustora-pc --help` lists all options.
 
-`rustora --replay <file> --viewer` plays back a replay in a debug viewer. Arrow keys or WASD scroll, the
+`rustora-pc --replay <file> --viewer` plays back a replay in a debug viewer. Arrow keys or WASD scroll, the
 mouse wheel zooms, space pauses, `+` and `-` change the speed, Tab cycles the shroud of each player,
 Escape quits. `--screenshot <out.webp> --tick <n>` renders one frame offscreen instead.
 
-`rustora --headless <command> ...` runs without window, graphics and sound, also on servers without
-ALSA or a GPU. `rustora --headless verify-replay <engine-dir> <support-dir> <replay> [sync-dump]`
-replays a game and compares the sync hashes; `bins/rustora/src/headless.rs` lists all commands.
+`rustora-pc --headless <command> ...` runs without window, graphics and sound, also on servers without
+ALSA or a GPU. `rustora-pc --headless verify-replay <engine-dir> <support-dir> <replay> [sync-dump]`
+replays a game and compares the sync hashes; `bins/rustora-pc/src/headless.rs` lists all commands.
 
 The server list and the multiplayer lobby show a general chat: the IRC channel `##openra-ingame-general` on
 Libera.Chat, joined as `openra_user_<name>`, or `ora_<name>` when that is longer than 16 characters. It is connected

@@ -39,7 +39,7 @@ appdir="$out.AppDir"
 rm -rf "$appdir"
 mkdir -p "$appdir/usr/bin" "$appdir/usr/share/rustora" "$appdir/usr/share/doc/rustora" \
   "$appdir/usr/share/applications" "$appdir/usr/share/icons/hicolor/256x256/apps"
-install -m 755 "$stage/rustora" "$stage/rustora-server" "$appdir/usr/bin/"
+install -m 755 "$stage/rustora-pc" "$stage/rustora-server" "$appdir/usr/bin/"
 cp -R "$stage/mods" "$appdir/usr/share/rustora/"
 for geoip in "$stage"/*.ZIP; do
   if [ -f "$geoip" ]; then cp "$geoip" "$appdir/usr/share/rustora/"; fi

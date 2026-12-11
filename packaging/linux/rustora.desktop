@@ -2,7 +2,7 @@
 Type=Application
 Name=rustora
 Comment=Real-time strategy game, a Rust port of OpenRA
-Exec=rustora
+Exec=rustora-pc
 Icon=rustora
 Terminal=false
 Categories=Game;StrategyGame;

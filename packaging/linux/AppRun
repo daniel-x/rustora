@@ -1,10 +1,10 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Entry point of the AppImage: `--server` runs rustora-server with the remaining arguments, anything else runs the
-# game with all arguments.
+# Entry point of the AppImage: `--server` runs rustora-server with the remaining arguments, anything else runs
+# rustora-pc with all arguments.
 here="$(dirname "$(readlink -f "$0")")"
 if [ "${1:-}" = "--server" ]; then
   shift
   exec "$here/usr/bin/rustora-server" "$@"
 fi
-exec "$here/usr/bin/rustora" "$@"
+exec "$here/usr/bin/rustora-pc" "$@"
