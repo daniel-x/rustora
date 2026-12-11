@@ -25,8 +25,7 @@ pub type Connected = Box<dyn FnOnce(Result<NetworkConnection, String>)>;
 struct Pending {
     connected: Connected,
     stream: webtransport::PageStream,
-    /// The datagrams of a direct session; a relayed session carries only the stream.
-    link: Option<webtransport::DatagramLink>,
+    link: webtransport::DatagramLink,
     received: std::sync::mpsc::Receiver<(i32, Vec<u8>)>,
     datagrams: std::sync::mpsc::Receiver<Vec<u8>>,
 }
@@ -106,8 +105,8 @@ impl Parser {
         let mut connection = NetworkConnection::assemble(Box::new(pending.stream), client_id, pending.received, self.alive.clone());
         connection.server = self.server.clone();
         connection.asset_endpoint = self.endpoint.clone();
-        connection.datagrams = pending.link.map(|link| Datagrams {
-            link,
+        connection.datagrams = Some(Datagrams {
+            link: pending.link,
             received: pending.datagrams,
             ticks: TickSender::default(),
             entries: EntryReceiver::default(),
@@ -134,8 +133,8 @@ impl Parser {
 impl NetworkConnection {
     /// Opens a WebTransport session with the server at `address` (`host:port`) and hands the connection to
     /// `connected` once the server sent the client index. A server that a browser can reach gets a session of its
-    /// own, which needs a certificate that the browser trusts. Any other server gets the stream of a session with a
-    /// relay server, which connects to it over TCP; the relayed game runs without datagrams, like on TCP.
+    /// own, which needs a certificate that the browser trusts. Any other server gets a session with a relay server,
+    /// which connects to it over TCP and translates between the two protocols.
     pub fn connect_web(address: &str, connected: Connected) {
         let Some(port) = address.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()) else {
             connected(Err(format!("{address}: no port")));
@@ -164,8 +163,8 @@ impl NetworkConnection {
         };
         let events = Box::new(move |event| parser.event(event));
         let opened = match relay {
-            _ if direct => webtransport::open(host_of(address), port, None, events).map(|(s, l)| (s, Some(l))),
-            Some((host, relay_port)) => webtransport::open_relay(host, relay_port, address, events).map(|s| (s, None)),
+            _ if direct => webtransport::open(host_of(address), port, None, events),
+            Some((host, relay_port)) => webtransport::open_relay(host, relay_port, address, events),
             None => {
                 connected(Err(format!("{address}: no relay server")));
                 return;

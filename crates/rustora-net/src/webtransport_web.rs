@@ -51,10 +51,11 @@ pub fn open(host: &str, port: u16, certificate_hash: Option<&str>, events: Box<d
     open_path(host, port, "/", certificate_hash, events)
 }
 
-/// Opens a relay session with the server at `host` and `port` that carries the stream of the game server at `target`
-/// (`host:port`) on [`RELAY_PATH`]. Returns `None` if the page offers no sessions.
-pub fn open_relay(host: &str, port: u16, target: &str, events: Box<dyn FnMut(Event)>) -> Option<PageStream> {
-    open_path(host, port, &format!("{RELAY_PATH}{target}"), None, events).map(|(stream, _)| stream)
+/// Opens a relay session with the server at `host` and `port` for the game server at `target` (`host:port`) on
+/// [`RELAY_PATH`]. The relay translates the session to the game server's TCP protocol. Returns `None` if the page
+/// offers no sessions.
+pub fn open_relay(host: &str, port: u16, target: &str, events: Box<dyn FnMut(Event)>) -> Option<(PageStream, DatagramLink)> {
+    open_path(host, port, &format!("{RELAY_PATH}{target}"), None, events)
 }
 
 fn open_path(

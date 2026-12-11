@@ -184,6 +184,25 @@ pub trait SessionHandler: Send + Sync + 'static {
     fn open_relay(&self, _remote: SocketAddr, _target: &str) -> Result<Box<dyn ByteStream>, RelayRefusal> {
         Err(RelayRefusal::Denied)
     }
+
+    /// Serves an accepted relay session. By default it connects the stream and the upstream connection both ways and
+    /// drops the datagrams.
+    fn relay(&self, session: RelaySession) {
+        if let Err(e) = splice(Box::new(session.stream), session.upstream) {
+            log::warn!(target: "server", "Relay session from {} failed: {e}", session.remote);
+        }
+    }
+}
+
+/// An accepted relay session: the stream and datagrams of the client and the upstream connection of
+/// [`SessionHandler::open_relay`].
+pub struct RelaySession {
+    pub stream: PipeEnd,
+    pub datagrams: DatagramLink,
+    /// The datagrams from the client.
+    pub received: std::sync::mpsc::Receiver<Vec<u8>>,
+    pub upstream: Box<dyn ByteStream>,
+    pub remote: SocketAddr,
 }
 
 /// Why a server does not relay a session; it answers the session request with the HTTP status in brackets.
@@ -333,9 +352,10 @@ fn splice(a: Box<dyn ByteStream>, b: Box<dyn ByteStream>) -> std::io::Result<()>
 }
 
 /// Serves a relay session to `target`: opens the upstream connection through `handler`, accepts the session and
-/// connects its stream to the upstream connection. Datagrams of the session are dropped.
+/// hands it to [`SessionHandler::relay`].
 async fn serve_relay(request: wtransport::endpoint::SessionRequest, remote: SocketAddr, target: String, handler: Arc<dyn SessionHandler>) {
-    let opened = tokio::task::spawn_blocking(move || handler.open_relay(remote, &target)).await;
+    let opener = handler.clone();
+    let opened = tokio::task::spawn_blocking(move || opener.open_relay(remote, &target)).await;
     let upstream = match opened {
         Ok(Ok(upstream)) => upstream,
         Ok(Err(RelayRefusal::Busy)) => return request.too_many_requests().await,
@@ -351,11 +371,25 @@ async fn serve_relay(request: wtransport::endpoint::SessionRequest, remote: Sock
         connection.close(0u32.into(), b"no stream");
         return;
     };
-    let spliced = bridge(connection.clone(), send, recv, |_| {}).and_then(|stream| splice(Box::new(stream), upstream));
-    if let Err(e) = spliced {
-        log::warn!(target: "server", "Relay session from {remote} failed: {e}");
-        connection.close(0u32.into(), b"");
-    }
+    let (datagrams, received) = std::sync::mpsc::channel();
+    let stream = match bridge(connection.clone(), send, recv, move |d| drop(datagrams.send(d))) {
+        Ok(stream) => stream,
+        Err(e) => {
+            log::warn!(target: "server", "Relay session from {remote} failed: {e}");
+            upstream.shutdown_stream();
+            connection.close(0u32.into(), b"");
+            return;
+        }
+    };
+    let datagrams = DatagramLink { connection };
+    let session = RelaySession {
+        stream,
+        datagrams,
+        received,
+        upstream,
+        remote,
+    };
+    tokio::task::spawn_blocking(move || handler.relay(session));
 }
 
 /// Accepts one session from any origin, so that web clients from other sites can connect. A session on
@@ -577,6 +611,19 @@ pub fn connect(
     on_datagram: impl Fn(Vec<u8>) + Send + 'static,
 ) -> Result<Session, String> {
     connect_path(host, port, "/", certificate_hash, timeout, on_datagram)
+}
+
+/// [`connect`] to a relay server at `host` and `port` for the game server at `target` (`ip:port`), see
+/// [`RELAY_PATH`].
+pub fn connect_relay(
+    host: &str,
+    port: u16,
+    target: &str,
+    certificate_hash: Option<&str>,
+    timeout: Duration,
+    on_datagram: impl Fn(Vec<u8>) + Send + 'static,
+) -> Result<Session, String> {
+    connect_path(host, port, &format!("{RELAY_PATH}{target}"), certificate_hash, timeout, on_datagram)
 }
 
 /// [`connect`] with the session on `path`.

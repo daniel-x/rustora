@@ -3,18 +3,29 @@
 
 //! The relay of web clients to game servers that browsers cannot reach, such as OpenRA servers, a rustora addition
 //! (`docs/webtransport-protocol.md`). A relay session on the WebTransport path `/relay/<ip>:<port>` gets a TCP
-//! connection to that game server, which carries the session's stream both ways. The relay connects only to public
-//! addresses that the master server lists for the server's mod and version, and it belongs to the process: relayed
-//! games keep running when the Server object that accepted them ends.
+//! connection to that game server. The relay connects only to public addresses that the master server lists for the
+//! server's mod and version, and it belongs to the process: relayed games keep running when the Server object that
+//! accepted them ends.
+//!
+//! The relay translates between the datagrams of the WebTransport protocol on the client's side and the OpenRA TCP
+//! protocol on the game server's side. It plays the server's part of the datagrams: it writes the ticks of the
+//! client's batches as order frames to the game server, acknowledges a tick when the game server's `Ack` for it
+//! arrives, sends the game server's in-game frames as batch entries and its pings as ping datagrams. Everything else
+//! passes through the stream unchanged. It forwards whatever arrives at once, without waiting for more.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use rustora_net::compact::{self, ClientBatch, ClientDatagram, ServerDatagram};
+use rustora_net::order::order_type;
 use rustora_net::stream::ByteStream;
-use rustora_net::webtransport::RelayRefusal;
+use rustora_net::webtransport::{DatagramLink, RelayRefusal, RelaySession};
+
+use crate::datagrams::DatagramState;
 
 /// The most relays of the process.
 const MAX_RELAYS: usize = 200;
@@ -26,6 +37,12 @@ const LIST_MAX_AGE: Duration = Duration::from_secs(60);
 /// advertising a moment ago.
 const LIST_MIN_AGE: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest frame the relay takes from the game server.
+const MAX_SERVER_FRAME: usize = 16 << 20;
+/// The longest frame the relay takes from the client.
+const MAX_CLIENT_FRAME: usize = 1 << 20;
+/// How long the relay waits at most for input when no datagram is due.
+const IDLE_WAIT: Duration = Duration::from_secs(1);
 
 /// The game server addresses of the master server and when they were fetched.
 #[derive(Default)]
@@ -121,6 +138,317 @@ impl Relay {
         }
         *count += 1;
         Ok(Slot { relay: self, client })
+    }
+}
+
+/// What the threads of a relay session hand to its translator.
+enum Input {
+    /// The first bytes from the game server: the handshake protocol version and the client index.
+    Hello(Vec<u8>),
+    /// A frame from the game server: the sending client, the frame number and the data after it.
+    Server {
+        from: i32,
+        frame: i32,
+        data: Vec<u8>,
+    },
+    /// A frame from the client on the stream: the frame number and the data after it.
+    Client {
+        frame: i32,
+        data: Vec<u8>,
+    },
+    Datagram(Vec<u8>),
+    /// One side ended, for this reason.
+    End(String),
+}
+
+/// Serves a relay session on threads of its own: readers of both streams and of the datagrams, and the translator.
+pub fn serve(session: RelaySession) {
+    let RelaySession {
+        stream,
+        datagrams,
+        received,
+        upstream,
+        remote,
+    } = session;
+    let clones = (|| Ok::<_, std::io::Error>((stream.try_clone_stream()?, upstream.try_clone_stream()?)))();
+    let Ok((client_writer, upstream_writer)) = clones else {
+        stream.shutdown_stream();
+        upstream.shutdown_stream();
+        return;
+    };
+    let (inputs, input) = channel();
+    let spawned = spawn_reader("Relay server read", inputs.clone(), move |inputs| read_server(upstream, inputs))
+        .and_then(|()| {
+            spawn_reader("Relay client read", inputs.clone(), move |inputs| {
+                read_client(Box::new(stream), inputs)
+            })
+        })
+        .and_then(|()| {
+            spawn_reader("Relay datagrams", inputs, move |inputs| {
+                for d in received {
+                    if inputs.send(Input::Datagram(d)).is_err() {
+                        break;
+                    }
+                }
+                Err("the session ended".to_string())
+            })
+        });
+    let mut translator = Translator {
+        client: client_writer,
+        upstream: upstream_writer,
+        link: datagrams.clone(),
+        datagrams: DatagramState::new(0, datagrams),
+        unacknowledged: VecDeque::new(),
+        order_latency: 0,
+    };
+    let reason = match spawned {
+        Ok(()) => translator.run(&input),
+        Err(e) => e.to_string(),
+    };
+    translator.client.shutdown_stream();
+    translator.upstream.shutdown_stream();
+    log::info!(target: "server", "Relay of {remote} ended: {reason}");
+}
+
+/// Starts a thread that runs `read` and reports how it ended.
+fn spawn_reader(
+    name: &str,
+    inputs: Sender<Input>,
+    read: impl FnOnce(&Sender<Input>) -> Result<(), String> + Send + 'static,
+) -> std::io::Result<()> {
+    std::thread::Builder::new().name(name.into()).spawn(move || {
+        let reason = read(&inputs).err().unwrap_or_else(|| "closed".to_string());
+        let _ = inputs.send(Input::End(reason));
+    })?;
+    Ok(())
+}
+
+fn read_i32(stream: &mut dyn Read, side: &str) -> Result<i32, String> {
+    let mut bytes = [0u8; 4];
+    stream.read_exact(&mut bytes).map_err(|e| format!("{side}: {e}"))?;
+    Ok(i32::from_le_bytes(bytes))
+}
+
+/// Reads the frame number and data of a frame whose length field was `length`, which counts both.
+fn read_frame(stream: &mut dyn Read, length: i32, max: usize, side: &str) -> Result<(i32, Vec<u8>), String> {
+    let length = usize::try_from(length).ok().filter(|l| (4..=max).contains(l));
+    let length = length.ok_or_else(|| format!("{side}: a frame of invalid length"))?;
+    let frame = read_i32(stream, side)?;
+    let mut data = vec![0u8; length - 4];
+    stream.read_exact(&mut data).map_err(|e| format!("{side}: {e}"))?;
+    Ok((frame, data))
+}
+
+/// Reads the game server's stream: the hello, then frames `length, client, frame, data`.
+fn read_server(mut stream: Box<dyn ByteStream>, inputs: &Sender<Input>) -> Result<(), String> {
+    let mut hello = vec![0u8; 8];
+    stream.read_exact(&mut hello).map_err(|e| format!("game server: {e}"))?;
+    inputs.send(Input::Hello(hello)).map_err(|e| e.to_string())?;
+    loop {
+        let length = read_i32(&mut stream, "game server")?;
+        let from = read_i32(&mut stream, "game server")?;
+        let (frame, data) = read_frame(&mut stream, length, MAX_SERVER_FRAME, "game server")?;
+        inputs.send(Input::Server { from, frame, data }).map_err(|e| e.to_string())?;
+    }
+}
+
+/// Reads the client's stream: frames `length, frame, data`.
+fn read_client(mut stream: Box<dyn ByteStream>, inputs: &Sender<Input>) -> Result<(), String> {
+    loop {
+        let length = read_i32(&mut stream, "client")?;
+        let (frame, data) = read_frame(&mut stream, length, MAX_CLIENT_FRAME, "client")?;
+        inputs.send(Input::Client { frame, data }).map_err(|e| e.to_string())?;
+    }
+}
+
+/// A frame from the server to a client: `length, from, frame, data`.
+fn server_frame(from: i32, frame: i32, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 12);
+    out.extend_from_slice(&(data.len() as i32 + 4).to_le_bytes());
+    out.extend_from_slice(&from.to_le_bytes());
+    out.extend_from_slice(&frame.to_le_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+/// Appends a frame from a client to the server to `out`: `length, frame, data`.
+fn push_client_frame(out: &mut Vec<u8>, frame: i32, data: &[u8]) {
+    out.extend_from_slice(&(data.len() as i32 + 4).to_le_bytes());
+    out.extend_from_slice(&frame.to_le_bytes());
+    out.extend_from_slice(data);
+}
+
+/// The translation of one relay session.
+struct Translator {
+    /// Writes to the client's stream.
+    client: Box<dyn ByteStream>,
+    /// Writes to the game server.
+    upstream: Box<dyn ByteStream>,
+    link: DatagramLink,
+    datagrams: DatagramState,
+    /// The order frames written to the game server that wait for its `Ack`, in order: the tick of a batch, or `None`
+    /// for an order frame from the client's stream, whose `Ack` passes through.
+    unacknowledged: VecDeque<Option<i32>>,
+    /// The game server's order latency, from its last `Ack` of a tick.
+    order_latency: i32,
+}
+
+impl Translator {
+    /// Translates until one side ends; returns why.
+    fn run(&mut self, input: &Receiver<Input>) -> String {
+        loop {
+            let wait = self.time_to_flush();
+            let first = match input.recv_timeout(wait) {
+                Ok(first) => Some(first),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return "the readers ended".to_string(),
+            };
+            for i in first.into_iter().chain(input.try_iter()) {
+                if let Err(reason) = self.handle(i) {
+                    return reason;
+                }
+            }
+            if let Err(reason) = self.flush() {
+                return reason;
+            }
+        }
+    }
+
+    fn time_to_flush(&self) -> Duration {
+        let due = self
+            .datagrams
+            .active
+            .then(|| self.datagrams.time_to_flush(Instant::now(), 0, Duration::ZERO));
+        due.flatten().unwrap_or(IDLE_WAIT)
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        if !self.datagrams.active {
+            return Ok(());
+        }
+        match self.datagrams.flush(self.order_latency, 0, Duration::ZERO, Instant::now()) {
+            Some(packet) => self.send_client(&server_frame(0, 0, &packet)),
+            None => Ok(()),
+        }
+    }
+
+    fn send_client(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.client.write_all(bytes).map_err(|e| format!("client: {e}"))
+    }
+
+    fn send_server(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.upstream.write_all(bytes).map_err(|e| format!("game server: {e}"))
+    }
+
+    fn handle(&mut self, input: Input) -> Result<(), String> {
+        match input {
+            Input::Hello(bytes) => self.send_client(&bytes),
+            Input::Server { from, frame, data } => self.server_frame_in(from, frame, data),
+            Input::Client { frame, data } => self.client_frame_in(frame, data),
+            Input::Datagram(data) => self.datagram(&data),
+            Input::End(reason) => Err(reason),
+        }
+    }
+
+    /// A frame of the game server: a ping becomes a ping datagram, an `Ack` of a tick the acknowledgement of the next
+    /// batch, an in-game frame an entry once the client switched to datagrams. The rest goes over the stream.
+    fn server_frame_in(&mut self, from: i32, frame: i32, data: Vec<u8>) -> Result<(), String> {
+        if frame == 0 && data.len() == 9 && data[0] == order_type::PING {
+            let timestamp = i64::from_le_bytes(data[1..9].try_into().unwrap_or_default());
+            self.link.send(
+                ServerDatagram::Ping {
+                    timestamp: timestamp as u64,
+                }
+                .encode(),
+            );
+            return Ok(());
+        }
+        if frame != 0 && from == 0 && data.len() == 2 && data[0] == order_type::ACK {
+            return self.server_ack(frame, data[1]);
+        }
+        if frame != 0 && self.datagrams.active {
+            self.datagrams.push(from, frame, &data, Instant::now());
+            return Ok(());
+        }
+        self.send_client(&server_frame(from, frame, &data))
+    }
+
+    /// An `Ack` of `count` order frames for `frame`. The acknowledged ticks get their order latency from it; the
+    /// `Ack`s of order frames from the stream pass through.
+    fn server_ack(&mut self, frame: i32, count: u8) -> Result<(), String> {
+        let mut passed = 0u8;
+        for _ in 0..count {
+            let Some(Some(tick)) = self.unacknowledged.pop_front() else {
+                passed += 1;
+                continue;
+            };
+            let latency = frame - tick;
+            if latency != self.order_latency && self.datagrams.has_unsent_ack() {
+                self.flush()?;
+            }
+            self.order_latency = latency;
+            self.datagrams.acknowledge(tick, Instant::now());
+        }
+        if passed == 0 {
+            return Ok(());
+        }
+        self.send_client(&server_frame(0, frame, &[order_type::ACK, passed]))
+    }
+
+    /// A frame of the client's stream: a compact packet is a batch, everything else goes to the game server.
+    fn client_frame_in(&mut self, frame: i32, data: Vec<u8>) -> Result<(), String> {
+        if frame == 0
+            && let Some(batch) = compact::from_stream_packet(&data)
+        {
+            let batch = ClientBatch::decode(batch).map_err(|e| format!("client: a malformed batch ({e})"))?;
+            return self.batch(batch);
+        }
+        if frame != 0 && data.first() != Some(&order_type::SYNC_HASH) {
+            self.unacknowledged.push_back(None);
+        }
+        let mut out = Vec::with_capacity(data.len() + 8);
+        push_client_frame(&mut out, frame, &data);
+        self.send_server(&out)
+    }
+
+    /// A datagram of the client: a pong becomes the answer to the game server's ping, a batch gets translated.
+    fn datagram(&mut self, data: &[u8]) -> Result<(), String> {
+        match ClientDatagram::decode(data) {
+            Ok(ClientDatagram::Pong { timestamp, queue_length }) => {
+                let mut ping = vec![order_type::PING];
+                ping.extend_from_slice(&(timestamp as i64).to_le_bytes());
+                ping.push(queue_length);
+                let mut out = Vec::with_capacity(18);
+                push_client_frame(&mut out, 0, &ping);
+                self.send_server(&out)
+            }
+            Ok(ClientDatagram::Batch(batch)) => self.batch(batch),
+            Err(e) => Err(format!("client: a malformed datagram ({e})")),
+        }
+    }
+
+    /// A batch of the client: its new ticks go to the game server as order and sync frames. The first batch switches
+    /// the in-game frames to datagrams, after a marker on the stream.
+    fn batch(&mut self, batch: ClientBatch) -> Result<(), String> {
+        if !self.datagrams.active {
+            let marker = self.datagrams.marker(self.order_latency);
+            self.send_client(&server_frame(0, 0, &marker))?;
+        }
+        let mut out = Vec::new();
+        for tick in self.datagrams.accept(batch) {
+            if tick.frame <= 0 || tick.syncs.iter().any(|s| s.frame <= 0) {
+                return Err("client: a batch with frames before the game".to_string());
+            }
+            push_client_frame(&mut out, tick.frame, &tick.order_data());
+            self.unacknowledged.push_back(Some(tick.frame));
+            for sync in &tick.syncs {
+                push_client_frame(&mut out, sync.frame, &sync.data());
+            }
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        self.send_server(&out)
     }
 }
 

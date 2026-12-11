@@ -425,6 +425,16 @@ impl SessionHandler for WebTransportEvents {
     fn open_relay(&self, remote: SocketAddr, target: &str) -> Result<Box<dyn ByteStream>, webtransport::RelayRefusal> {
         self.relay.ok_or(webtransport::RelayRefusal::Denied)?.open(remote, target)
     }
+
+    fn relay(&self, session: webtransport::RelaySession) {
+        let remote = session.remote;
+        if let Err(e) = std::thread::Builder::new()
+            .name("Relay".into())
+            .spawn(move || crate::relay::serve(session))
+        {
+            log::warn!(target: "server", "Relay session from {remote} failed: {e}");
+        }
+    }
 }
 
 /// Opens the WebTransport endpoint on the UDP port with the number of the TCP port, or hands the sessions of the
@@ -1531,7 +1541,8 @@ impl Server {
             return;
         };
         let marker = (!d.active).then(|| d.marker(latency));
-        let ticks = d.accept(batch, Instant::now());
+        let ticks = d.accept(batch);
+        d.acknowledge(d.last_tick(), Instant::now());
         if let Some(marker) = marker
             && let Some(c) = self.conn(player_index)
         {

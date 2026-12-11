@@ -43,6 +43,8 @@ pub struct DatagramState {
     /// The client switched its in-game frames to datagrams.
     pub active: bool,
     ticks: TickReceiver,
+    /// The last tick that the next batch acknowledges, see [`DatagramState::acknowledge`].
+    ack_tick: i32,
     entries: EntrySender,
     /// Since when frames or a tick acknowledgement wait that no batch carried yet.
     unsent_since: Option<Instant>,
@@ -69,6 +71,7 @@ impl DatagramState {
             link,
             active: false,
             ticks: TickReceiver::default(),
+            ack_tick: 0,
             entries: EntrySender::default(),
             unsent_since: None,
             ack_missed: false,
@@ -127,17 +130,31 @@ impl DatagramState {
         self.ping_history.iter().copied().collect()
     }
 
-    /// Takes a client batch that arrived at `now`: its acknowledgement and the ticks that follow the accepted ones. The
-    /// first batch makes the state active.
-    pub fn accept(&mut self, batch: ClientBatch, now: Instant) -> Vec<Tick> {
+    /// Takes a client batch: its acknowledgement and the ticks that follow the accepted ones. The first batch makes
+    /// the state active. The ticks stay unacknowledged until [`DatagramState::acknowledge`].
+    pub fn accept(&mut self, batch: ClientBatch) -> Vec<Tick> {
         self.active = true;
         self.entries.acknowledge(batch.ack_seq);
         self.ack_missed |= batch.ticks.last().is_some_and(|t| t.frame <= self.sent_ack);
-        let ticks = self.ticks.accept(batch);
-        if !ticks.is_empty() {
+        self.ticks.accept(batch)
+    }
+
+    /// The last tick that [`DatagramState::accept`] returned, 0 for none.
+    pub fn last_tick(&self) -> i32 {
+        self.ticks.last()
+    }
+
+    /// Acknowledges the ticks up to `tick` with the next batch, which goes out as new data at `now`.
+    pub fn acknowledge(&mut self, tick: i32, now: Instant) {
+        if tick > self.ack_tick {
+            self.ack_tick = tick;
             self.unsent_since.get_or_insert(now);
         }
-        ticks
+    }
+
+    /// An acknowledgement that no batch carried yet waits.
+    pub fn has_unsent_ack(&self) -> bool {
+        self.ack_tick != self.sent_ack
     }
 
     /// Queues a frame for the client: `data` is the data of an OpenRA frame from `from` after its frame number.
@@ -173,7 +190,7 @@ impl DatagramState {
     /// An empty server batch, which on the stream tells the client that the frames before it went over the stream.
     pub fn marker(&self, order_latency: i32) -> Vec<u8> {
         let batch = ServerBatch {
-            ack_tick: self.ticks.last(),
+            ack_tick: self.ack_tick,
             order_latency,
             entries: Vec::new(),
         };
@@ -189,7 +206,7 @@ impl DatagramState {
         if self.time_to_flush(now, complete_frame, coalescing) != Some(Duration::ZERO) {
             return None;
         }
-        let ack_tick = self.ticks.last();
+        let ack_tick = self.ack_tick;
         self.unsent_since = None;
         self.ack_missed = false;
         self.sent_ack = ack_tick;

@@ -93,9 +93,19 @@ which only speak TCP. The code is `crates/rustora-server/src/relay.rs`.
 - The server answers the session request with 403 when it does not relay to the address, 429 when there are too
   many relays and 404 when the game server does not accept the TCP connection within 5 s. Otherwise it accepts the
   session, and the client opens one bidirectional stream within 10 s.
-- The stream carries the game server's TCP byte stream both ways, unchanged. The relay drops datagrams, so the
-  client plays the whole game over the stream, like a TCP client, and answers the pings on the stream. When either
-  side ends, the relay ends the other.
+- The relay translates the session to the game server's TCP protocol. Toward the client it acts like a rustora
+  server with this protocol, toward the game server like a TCP client:
+  - The game server's pings become ping datagrams, and the client's pongs become ping answers on TCP with the
+    timestamp and queue length of the pong.
+  - The ticks of the client's batches become order and sync frames on TCP, each tick once and in order. The relay
+    acknowledges a tick when the game server's `Ack` for its order frame arrives, with the order latency
+    `Ack frame - tick`. Order frames that the client sent over the stream get their `Ack` over the stream.
+  - After the client's first batch, the marker goes over the stream, and the game server's frames with a frame number
+    other than 0 become batch entries, except the `Ack`s.
+  - Everything else passes through the stream unchanged.
+  - The relay forwards what arrives at once: it handles all input that is there, then sends one batch, without
+    waiting for further frames. Repeats follow the rules of the server above.
+- When either side ends, the relay ends the other.
 - Relay sessions belong to the server process. An independent server keeps its WebTransport endpoint open from one
   game to the next, so relayed games keep running when the server's own game ends.
 - The game server sees the relay's address as the client's address.

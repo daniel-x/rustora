@@ -25,7 +25,7 @@ use rustora_net::lobby_setup::{BotSetup, InitialLobby, LobbySetup, SlotSetup};
 use rustora_net::order::{RawOrder, RawTarget, order_type};
 use rustora_net::session::{Client, ClientState, Session};
 use rustora_net::stream::ByteStream;
-use rustora_net::webtransport;
+use rustora_net::webtransport::{self, RelayRefusal, RelaySession, SessionHandler};
 use rustora_server::mod_info::ServerMod;
 use rustora_server::server::{LocalConnector, Server, ServerSettings, ServerType};
 
@@ -707,6 +707,140 @@ fn web_transport_client_plays_with_a_tcp_client_over_datagrams() {
     assert!(a.pump(VERSION, |c| c.frames.iter().any(|f| f.client == w_index && f.frame == 7)));
     let frames: Vec<i32> = a.frames.iter().filter(|f| f.client == w_index).map(|f| f.frame).collect();
     assert_eq!(frames, [4, 5, 6, 7]);
+}
+
+/// Relays every session to the game server at `target`, without asking the master server.
+struct TestRelay(String);
+
+impl SessionHandler for TestRelay {
+    fn session(&self, _id: u64, _session: webtransport::Session) {}
+    fn datagram(&self, _id: u64, _data: Vec<u8>) {}
+    fn open_relay(&self, _remote: std::net::SocketAddr, target: &str) -> Result<Box<dyn ByteStream>, RelayRefusal> {
+        assert_eq!(target, self.0);
+        let stream = TcpStream::connect(target).map_err(|_| RelayRefusal::Unreachable)?;
+        stream.set_nodelay(true).unwrap();
+        Ok(Box::new(stream))
+    }
+    fn relay(&self, session: RelaySession) {
+        std::thread::spawn(move || rustora_server::relay::serve(session));
+    }
+}
+
+/// A client on a relay session plays with a TCP client of a game server that the relay reaches over TCP, like an
+/// OpenRA server. The relay turns the game server's pings into ping datagrams and the pongs into ping answers, acknowledges
+/// a tick with the order latency of the game server's `Ack`, and carries ticks and frames as datagrams after the marker,
+/// each once, while batches get repeated.
+#[test]
+fn a_relayed_client_plays_over_datagrams_with_a_tcp_client() {
+    let Some(engine) = engine_dir() else { return };
+    let server = start_server(&engine, &[]);
+    let mut a = join(server.port);
+    let target = format!("127.0.0.1:{}", server.port);
+    let relay = webtransport::ServerEndpoint::start(0, webtransport::Certificate::SelfSigned, Arc::new(TestRelay(target.clone()))).unwrap();
+    let hash = relay.certificate_hash().unwrap();
+    let (datagram_sender, datagrams) = channel();
+    let session = webtransport::connect_relay(
+        "127.0.0.1",
+        relay.local_port().unwrap(),
+        &target,
+        Some(&hash),
+        READ_PATIENCE,
+        move |d| {
+            let _ = datagram_sender.send(d);
+        },
+    )
+    .unwrap();
+    let link = session.datagrams;
+    let mut w = TestClient::from_stream(Box::new(session.stream));
+    assert!(w.pump(VERSION, TestClient::joined));
+    let ping = loop {
+        let data = datagrams.recv_timeout(READ_PATIENCE).expect("a ping datagram");
+        if let Ok(ServerDatagram::Ping { timestamp }) = ServerDatagram::decode(&data) {
+            break timestamp;
+        }
+    };
+    link.send(
+        ClientDatagram::Pong {
+            timestamp: ping.saturating_sub(1000),
+            queue_length: 0,
+        }
+        .encode(),
+    );
+    let (a_index, w_index) = (a.index, w.index);
+    let slow = |m: &String| {
+        let latencies = rustora_net::extensions::parse_latencies(m);
+        latencies.iter().any(|&(i, ms)| i == w_index && ms >= 1000)
+    };
+    assert!(w.pump(VERSION, |c| c.messages.iter().any(slow)), "{:?}", w.messages);
+    assert_eq!(w.stream_pings, 0);
+
+    w.command("spectate");
+    w.command("state NotReady");
+    assert!(a.pump(VERSION, |c| {
+        c.lobby
+            .client_with_index(w_index)
+            .is_some_and(|x| x.is_observer() && x.state == ClientState::NotReady)
+    }));
+    a.command("spectate");
+    a.command("slot_bot Multi0 0 normal");
+    assert!(a.pump(VERSION, |c| c.lobby.client_in_slot("Multi0").is_some()));
+    a.command("state Ready");
+    assert!(a.pump(VERSION, |c| c.got("StartGame") && c.frames.len() >= 6));
+    assert!(w.pump(VERSION, |c| c.got("StartGame") && c.frames.len() >= 6));
+    a.frames.clear();
+
+    let send = |batch: &ClientBatch| assert!(link.send(batch.encode()));
+    send(&ClientBatch {
+        ack_seq: 0,
+        first: true,
+        ticks: vec![empty_tick(1)],
+    });
+    let marker = loop {
+        let f = w.read_frame().expect("the marker");
+        if let Some(batch) = compact::from_stream_packet(&f.data).filter(|_| f.frame == 0) {
+            break ServerBatch::decode(batch).unwrap();
+        }
+    };
+    assert!(marker.entries.is_empty());
+    assert_eq!(next_batch(&datagrams, |b| b.ack_tick == 1).order_latency, 3);
+    assert!(a.pump(VERSION, |c| c.frames.iter().any(|f| f.client == w_index && f.frame == 4)));
+
+    let order = RawOrder {
+        subject: Some(5),
+        target: RawTarget::Cell {
+            cell: CPos::new(3, 4),
+            subcell: 0,
+        },
+        ..RawOrder::new("Move")
+    };
+    a.send_packet(1, &order.serialize());
+    let entry = |b: &ServerBatch| b.entries.iter().find(|e| e.from == a_index && e.frame == 4).cloned();
+    let first = entry(&next_batch(&datagrams, |b| entry(b).is_some())).unwrap();
+    assert_eq!(first.payload, Payload::Orders(vec![order]));
+    let resent = entry(&next_batch(&datagrams, |b| entry(b).is_some())).unwrap();
+    assert_eq!(resent.seq, first.seq);
+
+    let both = ClientBatch {
+        ack_seq: first.seq,
+        first: false,
+        ticks: vec![empty_tick(2), empty_tick(3)],
+    };
+    send(&both);
+    assert!(entry(&next_batch(&datagrams, |b| b.ack_tick == 3)).is_none());
+    send(&ClientBatch {
+        ticks: vec![empty_tick(2)],
+        ..both.clone()
+    });
+    send(&both);
+    send(&ClientBatch {
+        ack_seq: first.seq,
+        first: false,
+        ticks: vec![empty_tick(4)],
+    });
+    assert!(a.pump(VERSION, |c| c.frames.iter().any(|f| f.client == w_index && f.frame == 7)));
+    let frames: Vec<i32> = a.frames.iter().filter(|f| f.client == w_index).map(|f| f.frame).collect();
+    assert_eq!(frames, [4, 5, 6, 7]);
+    assert!(w.frames.iter().all(|f| f.data.first() != Some(&order_type::ACK)));
 }
 
 /// A WebTransport client in a game with two TCP clients gets a batch when all clients have sent their orders for a
