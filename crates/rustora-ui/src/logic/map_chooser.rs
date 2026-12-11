@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) The rustora authors. Ported from OpenRA, Copyright (c) The OpenRA Developers and Contributors.
 
-//! Port of `MapChooserLogic.cs`. Remote map queries are not ported: a remote pool lists the maps found locally.
+//! Port of `MapChooserLogic.cs`. With the map pool of the server, the chooser shows only the Remote tab: the maps of
+//! the pool, also those that the client does not have, whose details come from the server or the map repository.
 
 use rustora_core::hash::HashMap;
 use std::cell::{Cell, RefCell};
@@ -13,7 +14,7 @@ use rustora_client::map_cache::{MapClassification, MapPreview, MapStatus, MapVis
 
 use crate::fluent::MessageArg;
 use crate::loader::cell;
-use crate::logic::{NoLogic, button_prompt, cosmetic_random, message, message_with, services};
+use crate::logic::{button_prompt, cosmetic_random, message, message_with, services};
 use crate::widget::{Action, ChromeLogic, Getter, Ui, WidgetArgs, WidgetId};
 use crate::widgets::{DropDownButtonWidget, LabelWidget, LabelWithTooltipWidget, MapPreviewWidget, ScrollItemWidget, TextFieldWidget};
 
@@ -43,6 +44,9 @@ struct Chooser {
     category: RefCell<Option<String>>,
     map_filter: RefCell<Option<String>>,
     order_by: Cell<OrderBy>,
+    /// The maps of the remote pool whose details are still being searched for.
+    searching: Cell<i32>,
+    /// The maps of the remote pool that neither the client nor the remote search knows.
     unavailable: Cell<i32>,
 }
 
@@ -59,8 +63,18 @@ impl Chooser {
                 .cloned()
                 .collect()
         } else if let Some(pool) = &self.remote_map_pool {
-            let loaded: Vec<_> = pool.iter().filter_map(|uid| cache.get(uid)).collect();
-            self.unavailable.set((pool.len() - loaded.len()) as i32);
+            let (mut searching, mut unavailable) = (0, 0);
+            let mut loaded = Vec::new();
+            for uid in pool {
+                let preview = cache.get(uid);
+                match preview.as_ref().map(|p| p.status) {
+                    Some(MapStatus::Searching) => searching += 1,
+                    None | Some(MapStatus::Unavailable) => unavailable += 1,
+                    Some(_) => loaded.extend(preview),
+                }
+            }
+            self.searching.set(searching);
+            self.unavailable.set(unavailable);
             loaded
         } else {
             Vec::new()
@@ -379,6 +393,7 @@ pub fn create(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<RefCell<dy
         category: RefCell::new(None),
         map_filter: RefCell::new(None),
         order_by: Cell::new(OrderBy::Players),
+        searching: Cell::new(0),
         unavailable: Cell::new(0),
     });
 
@@ -494,15 +509,35 @@ pub fn create(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<RefCell<dy
 
     let remote_label = ui.child(widget, "REMOTE_MAP_LABEL");
     let a = this.clone();
-    ui.set_visible_fn(remote_label, move || a.remote_map_pool.is_some() && a.unavailable.get() > 0);
+    ui.set_visible_fn(remote_label, move || {
+        a.remote_map_pool.is_some() && (a.searching.get() > 0 || a.unavailable.get() > 0)
+    });
+    let searching_text = |n: i32| message_with(ui, "label-map-searching-count", &[("count", MessageArg::Number(n as i64))]);
+    let unavailable_text = |n: i32| message_with(ui, "label-map-unavailable-count", &[("count", MessageArg::Number(n as i64))]);
+    let pool_size = this.remote_map_pool.as_ref().map_or(0, Vec::len) as i32;
+    let texts: Vec<(String, String)> = (0..=pool_size).map(|n| (searching_text(n), unavailable_text(n))).collect();
+    let a = this.clone();
+    ui.get::<LabelWidget>(remote_label).get_text = Some(Rc::new(move || {
+        let (searching, unavailable) = (a.searching.get() as usize, a.unavailable.get() as usize);
+        match (texts.get(searching), texts.get(unavailable)) {
+            (Some((text, _)), _) if searching > 0 => text.clone(),
+            (_, Some((_, text))) => text.clone(),
+            _ => String::new(),
+        }
+    }));
+
+    if let Some(pool) = &this.remote_map_pool
+        && services(ui).settings.borrow().game.allow_downloading
+    {
+        let service = services(ui);
+        service
+            .map_repository
+            .query(&service.maps, &service.net, pool.iter().map(String::as_str));
+    }
 
     this.setup_map_tab(ui, MapClassification::User, "USER_MAPS_TAB_BUTTON", "USER_MAPS_TAB");
     this.setup_map_tab(ui, MapClassification::System, "SYSTEM_MAPS_TAB_BUTTON", "SYSTEM_MAPS_TAB");
     this.setup_map_tab(ui, MapClassification::Remote, "REMOTE_MAPS_TAB_BUTTON", "REMOTE_MAPS_TAB");
-
-    let count = this.unavailable.get() as i64;
-    let remote_text = message_with(ui, "label-map-unavailable-count", &[("count", MessageArg::Number(count))]);
-    ui.get::<LabelWidget>(remote_label).get_text = Some(Rc::new(move || remote_text.clone()));
 
     let cache = services(ui).maps.clone();
     let first_of_initial = this
@@ -529,5 +564,33 @@ pub fn create(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<RefCell<dy
     }
     let current = this.current_tab.get();
     this.enumerate_maps(ui, current);
-    cell(NoLogic)
+    let next_refresh = ui.run_time() + REMOTE_REFRESH_INTERVAL;
+    cell(ChooserLogic {
+        chooser: this,
+        next_refresh,
+    })
+}
+
+/// How often the Remote tab looks again at the maps that are being searched for, in milliseconds.
+const REMOTE_REFRESH_INTERVAL: i64 = 1000;
+
+/// Refreshes the Remote tab while the search for maps of the pool runs, like the `RunAfterDelay` of `RefreshMaps`.
+struct ChooserLogic {
+    chooser: Rc<Chooser>,
+    next_refresh: i64,
+}
+
+impl ChromeLogic for ChooserLogic {
+    fn tick(&mut self, ui: &mut Ui) {
+        let chooser = &self.chooser;
+        if chooser.remote_map_pool.is_none() || chooser.searching.get() == 0 || ui.run_time() < self.next_refresh {
+            return;
+        }
+        self.next_refresh = ui.run_time() + REMOTE_REFRESH_INTERVAL;
+        let missing = chooser.searching.get() + chooser.unavailable.get();
+        chooser.refresh_maps(ui, MapClassification::Remote);
+        if chooser.current_tab.get() == MapClassification::Remote && missing != chooser.searching.get() + chooser.unavailable.get() {
+            chooser.enumerate_maps(ui, MapClassification::Remote);
+        }
+    }
 }

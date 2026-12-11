@@ -838,6 +838,10 @@ pub fn process_client_order(
             }
         }
         extensions::SYNC_LATENCY => net.latencies = extensions::parse_latencies(text).into_iter().collect(),
+        "SyncMapPool" => {
+            let uids = text.split(',').map(str::trim).filter(|uid| !uid.is_empty());
+            net.server_map_pool = Some(uids.map(str::to_string).collect());
+        }
         "SyncClientPings" => {}
         extensions::SYNC_CLIENT_SOFTWARE => {
             net.client_software = extensions::parse_client_software(text).into_iter().collect();
@@ -909,6 +913,26 @@ mod tests {
             ..RawOrder::from_target_string("Chat", "hi", true)
         };
         chat_notification(net, Some(world), 3, &order).and_then(|n| n.prefix)
+    }
+
+    #[test]
+    fn the_map_pool_of_the_server_is_kept_for_the_map_chooser() {
+        let mut net = net_with(1);
+        let order = RawOrder::from_target_string("SyncMapPool", "a1, b2,c3", true);
+        struct NoFiles;
+        impl rustora_fs::ReadFs for NoFiles {
+            fn try_open(&self, _filename: &str) -> Option<Vec<u8>> {
+                None
+            }
+            fn exists(&self, _filename: &str) -> bool {
+                false
+            }
+        }
+        process_client_order(&Messages::new(&[], &NoFiles), &mut net, None, 0, &order, 0).unwrap();
+        assert_eq!(
+            net.server_map_pool,
+            Some(vec!["a1".to_string(), "b2".to_string(), "c3".to_string()])
+        );
     }
 
     #[test]
