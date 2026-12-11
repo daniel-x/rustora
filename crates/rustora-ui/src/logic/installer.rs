@@ -145,6 +145,10 @@ pub fn create_prompt(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<Ref
             quit_text.clone()
         }
     }));
+    if cfg!(target_arch = "wasm32") {
+        let shown = installed.clone();
+        ui.set_visible_fn(quit, move || shown.get());
+    }
     ui.button(quit).on_click = Some(Rc::new(move |ui| {
         if installed.get() {
             continue_loading(ui);

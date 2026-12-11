@@ -213,6 +213,9 @@ pub fn create(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<RefCell<dy
         ui.open_window("CREDITS_PANEL", args);
     });
     on_click(ui, main_menu, "QUIT_BUTTON", |ui| ui.requests.push(AppRequest::Quit));
+    if cfg!(target_arch = "wasm32") {
+        hide_quit_button(ui, main_menu);
+    }
 
     let singleplayer = panel(ui, "SINGLEPLAYER_MENU", MenuType::Singleplayer);
     let missions_menu = menu.clone();
@@ -299,4 +302,13 @@ pub fn create(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<RefCell<dy
         open_menu_based_on_last_game(ui, &menu);
     }
     cell(NoLogic)
+}
+
+/// rustora: a web page has no Quit button, since a page ends when the browser leaves it. The main menu panel gets
+/// shorter by the button's row, the last one.
+fn hide_quit_button(ui: &mut Ui, main_menu: WidgetId) {
+    let quit = ui.child(main_menu, "QUIT_BUTTON");
+    let row = ui.node(quit).bounds.h + 10;
+    ui.node_mut(quit).visible = false;
+    ui.node_mut(main_menu).bounds.h -= row;
 }
