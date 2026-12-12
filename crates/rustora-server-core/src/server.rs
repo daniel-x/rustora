@@ -1976,9 +1976,9 @@ impl Server {
     }
 }
 
-/// `WriteLineWithTimeStamp`: a console line with the local time.
+/// `WriteLineWithTimeStamp`: a console line with the time in UTC.
 fn write_line_with_time_stamp(line: &str) {
-    println!("[{}] {line}", chrono::Local::now().format("%Y-%m-%dT%H:%M:%S"));
+    println!("[{}] {line}", rustora_core::log_channels::utc_timestamp());
 }
 
 #[cfg(test)]

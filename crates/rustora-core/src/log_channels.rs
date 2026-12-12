@@ -28,7 +28,12 @@ const CREATE_LOG_FILE_MAX_RETRY_COUNT: usize = 128;
 const ROTATE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_EXCEPTION_LOGS: usize = 20;
 /// `ServerSettings.TimestampFormat`.
-const TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%S";
+const TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
+
+/// The current time in UTC as written in front of log lines, e.g. `2026-12-12T09:30:00Z`.
+pub fn utc_timestamp() -> String {
+    chrono::Utc::now().format(TIMESTAMP_FORMAT).to_string()
+}
 
 /// A channel and its file, the arguments of `Log.AddChannel`.
 #[derive(Clone, Copy, Debug)]
@@ -306,7 +311,7 @@ impl log::Log for ChannelLogger {
         let mut state = self.lock();
         let channel = self.channel(&mut state, name);
         let line = if channel.timestamped {
-            format!("[{}] {}\n", chrono::Local::now().format(TIMESTAMP_FORMAT), record.args())
+            format!("[{}] {}\n", utc_timestamp(), record.args())
         } else {
             format!("{}\n", record.args())
         };

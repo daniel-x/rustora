@@ -118,7 +118,12 @@ impl log::Log for ConsoleLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let text = JsValue::from(format!("[{}] {}", record.target(), record.args()));
+        let text = JsValue::from(format!(
+            "[{}] [{}] {}",
+            rustora_core::log_channels::utc_timestamp(),
+            record.target(),
+            record.args()
+        ));
         match record.level() {
             log::Level::Error => web_sys::console::error_1(&text),
             log::Level::Warn => web_sys::console::warn_1(&text),
