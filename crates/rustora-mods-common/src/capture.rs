@@ -44,7 +44,6 @@ pub fn register(r: &mut TraitRegistry) {
     r.register("RequiresSpecificOwners", |n| load_info!(RequiresSpecificOwnersInfo, n));
     r.register("TransformOnCapture", |n| load_info!(TransformOnCaptureInfo, n));
     r.register("GivesCashOnCapture", |n| load_info!(GivesCashOnCaptureInfo, n));
-    r.register("CapturableProgressBar", |n| load_info!(CapturableProgressBarInfo, n));
     r.register("CapturableProgressBlink", |n| load_info!(CapturableProgressBlinkInfo, n));
 }
 
@@ -1003,54 +1002,6 @@ impl INotifyCapture for GivesCashOnCapture {
     }
 }
 
-#[derive(Clone, Debug, Default, FieldLoad)]
-pub struct CapturableProgressBarInfo {
-    #[field(ignore)]
-    pub instance_name: Option<String>,
-    #[field(flatten)]
-    pub base: ConditionalTraitInfo,
-}
-
-#[derive(rustora_engine::persist::Persist)]
-pub struct CapturableProgressBar {
-    state: ConditionalState,
-    progress: RefCell<rustora_core::hash::IndexMap<u32, (i32, i32)>>,
-}
-
-register_traits!(CapturableProgressBar: ICaptureProgressWatcher, INotifyCreated, IObservesVariables, IDisabledTrait, ISync);
-info_impl!(CapturableProgressBarInfo => |info, _init| Some(Rc::new(CapturableProgressBar {
-    state: ConditionalState::new(&info.base),
-    progress: RefCell::new(rustora_core::hash::IndexMap::default()),
-})));
-rustora_engine::conditional_simple!(CapturableProgressBar);
-
-impl CapturableProgressBar {
-    /// `ISelectionBar.GetValue`.
-    pub fn value(&self) -> f32 {
-        if self.state.is_trait_disabled() {
-            return 0.0;
-        }
-        self.progress
-            .borrow()
-            .values()
-            .map(|(c, t)| *c as f32 / *t as f32)
-            .fold(0.0, f32::max)
-    }
-}
-
-impl ICaptureProgressWatcher for CapturableProgressBar {
-    fn update(&self, self_: &ActorRef, captor: &ActorRef, target: &ActorRef, current: i32, total: i32) {
-        if self_.id != target.id {
-            return;
-        }
-        if total == 0 {
-            self.progress.borrow_mut().shift_remove(&captor.id);
-        } else {
-            self.progress.borrow_mut().insert(captor.id, (current, total));
-        }
-    }
-}
-
 #[derive(Clone, Debug, FieldLoad)]
 pub struct CapturableProgressBlinkInfo {
     #[field(ignore)]
@@ -1070,16 +1021,73 @@ impl Default for CapturableProgressBlinkInfo {
     }
 }
 
-/// `CapturableProgressBlink` draws `FlashTarget` effects only, which the renderer doesn't have yet; the trait keeps
-/// the sync shape of the conditional base.
+/// `CapturableProgressBlink`: flashes the target and its captors in the captor owner's color while a capture is in
+/// progress, one player after another, 4 ticks apart.
 #[derive(rustora_engine::persist::Persist)]
 pub struct CapturableProgressBlink {
+    info: Rc<CapturableProgressBlinkInfo>,
     state: ConditionalState,
+    captor_owners: RefCell<Vec<PlayerRef>>,
+    captors: RefCell<Vec<ActorRef>>,
+    tick: Cell<i32>,
 }
 
-register_traits!(CapturableProgressBlink: INotifyCreated, IObservesVariables, IDisabledTrait, ISync);
-info_impl!(CapturableProgressBlinkInfo => |info, _init| Some(Rc::new(CapturableProgressBlink { state: ConditionalState::new(&info.base) })));
+register_traits!(CapturableProgressBlink: ICaptureProgressWatcher, ITick, INotifyCreated, IObservesVariables, IDisabledTrait, ISync);
+info_impl!(CapturableProgressBlinkInfo => |info, _init| Some(Rc::new(CapturableProgressBlink {
+    state: ConditionalState::new(&info.base),
+    info,
+    captor_owners: RefCell::new(Vec::new()),
+    captors: RefCell::new(Vec::new()),
+    tick: Cell::new(0),
+})));
 rustora_engine::conditional_simple!(CapturableProgressBlink);
+
+impl ICaptureProgressWatcher for CapturableProgressBlink {
+    fn update(&self, self_: &ActorRef, captor: &ActorRef, target: &ActorRef, _current: i32, total: i32) {
+        if self_.id != target.id {
+            return;
+        }
+        let owner = captor.owner();
+        let mut captors = self.captors.borrow_mut();
+        let mut owners = self.captor_owners.borrow_mut();
+        if total == 0 {
+            captors.retain(|c| c.id != captor.id);
+            if !captors.iter().any(|c| Rc::ptr_eq(&c.owner(), &owner)) {
+                owners.retain(|o| !Rc::ptr_eq(o, &owner));
+            }
+        } else if !captors.iter().any(|c| c.id == captor.id) {
+            captors.push(captor.clone());
+            if !owners.iter().any(|o| Rc::ptr_eq(o, &owner)) {
+                owners.push(owner);
+            }
+        }
+    }
+}
+
+impl ITick for CapturableProgressBlink {
+    fn tick(&self, self_: &ActorRef) {
+        if self.state.is_trait_disabled() {
+            return;
+        }
+        let owners = self.captor_owners.borrow();
+        if owners.is_empty() {
+            self.tick.set(0);
+            return;
+        }
+        let tick = self.tick.get();
+        if tick % 4 == 0
+            && let Some(owner) = owners.get((tick / 4) as usize)
+        {
+            let world = self_.world();
+            let color = owner.color();
+            world.add_effect(crate::effects::FlashTarget::new(&world, self_.clone(), color, 0.5, 2, 2, 0));
+            for captor in self.captors.borrow().iter().filter(|c| Rc::ptr_eq(&c.owner(), owner)) {
+                world.add_effect(crate::effects::FlashTarget::new(&world, captor.clone(), color, 0.5, 2, 2, 0));
+            }
+        }
+        self.tick.set(if tick + 1 >= self.info.interval { 0 } else { tick + 1 });
+    }
+}
 
 rustora_engine::persist_trait_refs!(dyn ICaptureProgressWatcher);
 
