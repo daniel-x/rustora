@@ -171,6 +171,50 @@ pub struct NetworkConnection {
     /// rustora: the asset session of a server that offers WebTransport, which answers the map queries and map
     /// downloads of its lobby.
     asset_endpoint: Option<AssetEndpoint>,
+    /// The stream that the connection reads itself, without a thread; see [`NetworkConnection::from_polled_stream`].
+    polled: Option<PolledReader>,
+}
+
+/// Reads the frames of the server from a stream without a thread of its own, for the browser.
+struct PolledReader {
+    stream: Box<dyn ByteStream>,
+    /// Bytes of a frame that has not arrived in full.
+    buffer: Vec<u8>,
+    packets: std::sync::mpsc::Sender<(i32, Vec<u8>)>,
+}
+
+impl PolledReader {
+    /// Hands the frames that arrived to `packets`. Returns false once the stream ended.
+    fn pump(&mut self) -> bool {
+        let mut chunk = [0u8; 16384];
+        let open = loop {
+            match self.stream.try_read(&mut chunk) {
+                Ok(0) => break false,
+                Ok(n) => self.buffer.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break true,
+                Err(e) => {
+                    log::warn!(target: "client", "The connection ended: {e}");
+                    break false;
+                }
+            }
+        };
+        while self.buffer.len() >= 8 {
+            let length = i32::from_le_bytes([self.buffer[0], self.buffer[1], self.buffer[2], self.buffer[3]]);
+            if length <= 0 {
+                log::warn!(target: "client", "The connection ended: a frame without data");
+                return false;
+            }
+            let end = 8 + length as usize;
+            if self.buffer.len() < end {
+                break;
+            }
+            let from = i32::from_le_bytes([self.buffer[4], self.buffer[5], self.buffer[6], self.buffer[7]]);
+            let data = self.buffer[8..end].to_vec();
+            self.buffer.drain(..end);
+            let _ = self.packets.send((from, data));
+        }
+        open
+    }
 }
 
 /// Closes the stream, so the server notices at once that the client left.
@@ -301,7 +345,38 @@ impl NetworkConnection {
             server: String::new(),
             recent: VecDeque::new(),
             asset_endpoint: None,
+            polled: None,
         }
+    }
+
+    /// A connection on `stream` that the client reads in [`NetworkConnection::receive`] instead of on a thread, for
+    /// the browser, which has none. The server must have sent the handshake version and the client index already.
+    pub fn from_polled_stream(mut stream: Box<dyn ByteStream>) -> Result<NetworkConnection, String> {
+        let mut hello = [0u8; 8];
+        let mut filled = 0;
+        while filled < hello.len() {
+            match stream.try_read(&mut hello[filled..]) {
+                Ok(0) => return Err("the server closed the connection".to_string()),
+                Ok(n) => filled += n,
+                Err(e) => return Err(format!("no handshake from the server: {e}")),
+            }
+        }
+        let protocol = i32::from_le_bytes([hello[0], hello[1], hello[2], hello[3]]);
+        if protocol != HANDSHAKE_PROTOCOL {
+            return Err(format!(
+                "Handshake protocol version mismatch. Server={protocol} Client={HANDSHAKE_PROTOCOL}"
+            ));
+        }
+        let client_id = i32::from_le_bytes([hello[4], hello[5], hello[6], hello[7]]);
+        let reader = stream.try_clone_stream().map_err(|e| e.to_string())?;
+        let (packets, received) = channel();
+        let mut connection = NetworkConnection::assemble(stream, client_id, received, Arc::new(AtomicBool::new(true)));
+        connection.polled = Some(PolledReader {
+            stream: reader,
+            buffer: Vec::new(),
+            packets,
+        });
+        Ok(connection)
     }
 
     /// The asset session of the server, if it offers WebTransport.
@@ -483,6 +558,12 @@ impl NetworkConnection {
             });
         }
         self.pump_datagrams();
+        if let Some(reader) = &mut self.polled
+            && !reader.pump()
+        {
+            self.polled = None;
+            self.connected.store(false, Ordering::Relaxed);
+        }
         loop {
             let (from, data) = match self.injected.pop_front() {
                 Some(p) => p,

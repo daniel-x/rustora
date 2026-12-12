@@ -16,8 +16,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use web_time::Instant;
 
+use crate::single_player::SinglePlayerHost;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::single_player::{SinglePlayerHost, StartedServer};
+use crate::single_player::StartedServer;
 use chrono::Timelike;
 use rustora_client::game_information::timestamped_filename;
 use rustora_client::local_profile::LocalPlayerProfile;
@@ -33,11 +34,9 @@ use rustora_game::map::MapPackage;
 use rustora_game::moddata::ModData;
 use rustora_launch::net_client::{JoinOptions, NetworkConnection, handshake_response};
 use rustora_net::extensions;
-#[cfg(not(target_arch = "wasm32"))]
 use rustora_net::lobby_setup::InitialLobby;
 use rustora_net::order::RawOrder;
 use rustora_net::session::{ClientState, ConnectionQuality, Session};
-#[cfg(not(target_arch = "wasm32"))]
 use rustora_server_core::server::{ServerSettings, ServerType};
 use rustora_ui::fluent::{MessageArg, Messages};
 use rustora_ui::logic::color_picker::ColorRules;
@@ -56,7 +55,6 @@ const LISTENING_ON_PORT: &str = "Listening on port ";
 const CHAT_MESSAGE_MAX_LENGTH: usize = 2500;
 const JOINED: &str = "notification-joined";
 /// The server name of `Game.CreateLocalServer`.
-#[cfg(not(target_arch = "wasm32"))]
 const LOCAL_GAME_NAME: &str = "Skirmish Game";
 const LEFT: &str = "notification-lobby-disconnected";
 /// The orders that bring a change of the lobby, `INotifySyncLobbyInfo.LobbyInfoSynced` on the server.
@@ -220,7 +218,6 @@ pub struct NetClient {
     created_port: Option<u16>,
     /// The multiplayer server process this client started.
     server: Option<Child>,
-    #[cfg(not(target_arch = "wasm32"))]
     single_player: SinglePlayerHost,
     /// The single player server of the last `start_single_player`.
     #[cfg(not(target_arch = "wasm32"))]
@@ -259,7 +256,6 @@ impl NetClient {
             started_port: None,
             created_port: None,
             server: None,
-            #[cfg(not(target_arch = "wasm32"))]
             single_player: SinglePlayerHost::start(engine, support, mod_id),
             #[cfg(not(target_arch = "wasm32"))]
             single_player_server: None,
@@ -299,7 +295,6 @@ impl NetClient {
 
     /// `Game.CreateLocalServer`: starts the single player server for `map`. A skirmish restores the setup of the
     /// skirmish file, and each lobby change is saved to it.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn start_single_player(&mut self, map: String, skirmish: bool) {
         self.replace_server(None);
         self.stop_single_player_server();
@@ -319,14 +314,14 @@ impl NetClient {
             initial_lobby,
             ..Default::default()
         };
-        self.single_player_server = Some(self.single_player.start_server(settings));
-    }
-
-    /// The browser build has no single player server yet, so the join that follows fails.
-    #[cfg(target_arch = "wasm32")]
-    pub fn start_single_player(&mut self, _map: String, _skirmish: bool) {
-        self.replace_server(None);
-        log::error!("The browser build has no single player server for {}.", self.mod_id);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.single_player_server = Some(self.single_player.start_server(settings));
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Err(e) = self.single_player.start_server(settings) {
+            log::error!(target: "server", "The single player server failed: {e}");
+        }
     }
 
     fn stop_single_player_server(&mut self) {
@@ -334,7 +329,15 @@ impl NetClient {
         if let Some(server) = self.single_player_server.take() {
             server.shutdown();
         }
+        #[cfg(target_arch = "wasm32")]
+        self.single_player.shutdown();
         self.skirmish_file = None;
+    }
+
+    /// Steps the single player server of the browser, which has no thread of its own; native builds run it on one.
+    pub fn step_single_player(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        self.single_player.step();
     }
 
     /// Stops the server process this client started last, if it still runs, and keeps `server` in its place.
@@ -378,7 +381,11 @@ impl NetClient {
         match target {
             #[cfg(target_arch = "wasm32")]
             JoinTarget::SinglePlayer => {
-                let _ = send.send(Err("the browser build has no single player server".to_string()));
+                let connection = self
+                    .single_player
+                    .connect()
+                    .and_then(|pipe| NetworkConnection::from_polled_stream(Box::new(pipe)));
+                let _ = send.send(connection);
             }
             #[cfg(not(target_arch = "wasm32"))]
             JoinTarget::SinglePlayer => {

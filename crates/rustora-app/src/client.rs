@@ -1402,6 +1402,7 @@ impl Client {
         if self.pending_load.is_some() {
             return;
         }
+        self.net.step_single_player();
         let now = self.ui.run_time();
         let ui_due = self.ui_tick_time.should_advance(now, UI_TIMESTEP);
         if ui_due {
