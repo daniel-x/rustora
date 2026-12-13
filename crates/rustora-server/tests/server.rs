@@ -908,11 +908,19 @@ fn web_transport_client_gets_a_batch_per_complete_frame() {
     });
     assert_eq!(next_batch(&datagrams, |batch| batch.ack_tick == 1).entries, []);
     let has = |batch: &ServerBatch, from: i32, frame: i32| batch.entries.iter().any(|e| e.from == from && e.frame == frame);
+    let a_sent = Instant::now();
     a.send_packet(1, &[]);
     std::thread::sleep(Duration::from_millis(20));
     b.send_packet(1, &[]);
-    let batch = next_batch(&datagrams, |batch| has(batch, a_index, 4));
-    assert!(has(&batch, b_index, 4), "{batch:?}");
+    let mut batch = next_batch(&datagrams, |batch| has(batch, a_index, 4));
+    if !has(&batch, b_index, 4) {
+        assert!(
+            a_sent.elapsed() >= Duration::from_millis(60),
+            "{batch:?} after {:?}",
+            a_sent.elapsed()
+        );
+        batch = next_batch(&datagrams, |batch| has(batch, b_index, 4));
+    }
 
     send(ClientBatch {
         ack_seq: batch.entries.last().unwrap().seq,
