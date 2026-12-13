@@ -113,6 +113,14 @@ impl<T: SettingValue> SettingValue for Vec<T> {
     }
 }
 
+/// The default of `StatusBars`: rustora-web shows the health of damaged actors and their other bars, such as build
+/// progress, without selecting them; rustora-pc keeps the default of OpenRA.
+const DEFAULT_STATUS_BARS: StatusBarsType = if cfg!(target_arch = "wasm32") {
+    StatusBarsType::DamageShow
+} else {
+    StatusBarsType::Standard
+};
+
 macro_rules! setting_enum {
     ($(#[$meta:meta])* $name:ident { $($variant:ident),+ $(,)? }) => {
         $(#[$meta])*
@@ -390,7 +398,7 @@ section!(
         "UseClassicMouseStyle" use_classic_mouse_style: bool = false,
         "UseAlternateScrollButton" use_alternate_scroll_button: bool = false,
         "HideReplayChat" hide_replay_chat: bool = false,
-        "StatusBars" status_bars: StatusBarsType = StatusBarsType::Standard,
+        "StatusBars" status_bars: StatusBarsType = DEFAULT_STATUS_BARS,
         "TargetLines" target_lines: TargetLinesType = TargetLinesType::Manual,
         "UsePlayerStanceColors" use_player_stance_colors: bool = false,
         "AllowDownloading" allow_downloading: bool = true,
