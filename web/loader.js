@@ -388,17 +388,38 @@ async function startAudio() {
 // Whether the page itself is leaving fullscreen, not the browser on Esc.
 let leavingFullscreen = false;
 
+// Whether a switch between fullscreen and a window is still in progress.
+let fullscreenSwitching = false;
+
 // Switches the page between fullscreen and a window. In fullscreen, browsers with the Keyboard Lock API (Chrome)
-// hand Esc to the game; holding Esc leaves fullscreen there.
+// hand Esc to the game; holding Esc leaves fullscreen there. A toggle during a switch is ignored, since overlapping
+// switches can stall the browser and the desktop compositor.
 function toggleFullscreen() {
+  if (fullscreenSwitching) {
+    return;
+  }
+  fullscreenSwitching = true;
+  const switched = () => {
+    fullscreenSwitching = false;
+  };
   if (document.fullscreenElement) {
     leavingFullscreen = true;
-    document.exitFullscreen().catch(() => {});
+    document.exitFullscreen().then(switched, (e) => {
+      leavingFullscreen = false;
+      switched();
+      console.warn("No window: " + e);
+    });
   } else {
     document.documentElement
       .requestFullscreen()
-      .then(() => navigator.keyboard && navigator.keyboard.lock(["Escape"]))
-      .catch((e) => console.warn("No fullscreen: " + e));
+      .then(() => {
+        switched();
+        return navigator.keyboard && navigator.keyboard.lock(["Escape"]);
+      })
+      .catch((e) => {
+        switched();
+        console.warn("No fullscreen: " + e);
+      });
   }
 }
 
