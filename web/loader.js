@@ -539,8 +539,31 @@ function logUncaughtErrors() {
   });
 }
 
+// Logs with the UTC time when the browser loses or restores the game's WebGL context, and when two animation frames
+// of a visible page are more than 500 ms apart. The times match freezes to GPU faults in the kernel log.
+function logGpuStalls() {
+  const utc = () => new Date().toISOString();
+  window.addEventListener("webglcontextlost", () => console.warn(`[${utc()}] WebGL context lost`), { capture: true });
+  window.addEventListener("webglcontextrestored", () => console.warn(`[${utc()}] WebGL context restored`), {
+    capture: true,
+  });
+  let last = null;
+  document.addEventListener("visibilitychange", () => {
+    last = null;
+  });
+  const frame = (now) => {
+    if (last !== null && now - last > 500) {
+      console.warn(`[${utc()}] No frame for ${Math.round(now - last)} ms`);
+    }
+    last = document.visibilityState === "visible" ? now : null;
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+}
+
 async function main() {
   logUncaughtErrors();
+  logGpuStalls();
   resumeAudioOnInput();
   handlePageKeys();
   handlePaste();
