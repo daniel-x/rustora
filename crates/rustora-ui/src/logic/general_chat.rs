@@ -208,6 +208,7 @@ fn multiplayer_menu_open(ui: &Ui) -> bool {
 
 struct GeneralChatLogic {
     panel: WidgetId,
+    title: WidgetId,
     display: WidgetId,
     user_list: WidgetId,
     templates: [(TextNotificationPool, WidgetId); 2],
@@ -215,6 +216,8 @@ struct GeneralChatLogic {
     seen: usize,
     /// The `users_revision` that the user list shows.
     users_shown: Option<u64>,
+    /// The window size that the chat and the dialogs beside it are laid out for.
+    resolution: (i32, i32),
 }
 
 impl GeneralChatLogic {
@@ -248,6 +251,38 @@ impl GeneralChatLogic {
         }
     }
 
+    /// Lays out the chat, the server list and the multiplayer lobby for the current window size, and fills the chat
+    /// display and the user list again for their new widths.
+    fn relayout(&mut self, ui: &mut Ui) {
+        self.resolution = ui.resolution;
+        ui.node_mut(self.panel).bounds = chat_rect(ui.resolution);
+        ui.relayout_children(self.panel);
+        show_title(ui, self.title);
+        let multiplayer = services(ui).net.borrow().target != JoinTarget::SinglePlayer;
+        for window in ui.windows().to_vec() {
+            let beside_chat = match ui.node(window).id.as_deref() {
+                Some("MULTIPLAYER_PANEL") => true,
+                Some("SERVER_LOBBY") => multiplayer,
+                _ => false,
+            };
+            if beside_chat {
+                place_dialog(ui, window);
+                ui.relayout_children(window);
+            }
+        }
+        ui.remove_children(self.display);
+        let services = services(ui);
+        let (history, total) = {
+            let chat = services.general_chat.borrow();
+            (chat.lines.iter().cloned().collect::<Vec<_>>(), chat.total)
+        };
+        for line in &history {
+            self.add_line(ui, line);
+        }
+        self.seen = total;
+        self.users_shown = None;
+    }
+
     /// Whether the top window leaves the chat uncovered. The server list and the lobby do not count: they may
     /// overlap the chat in small windows.
     fn uncovered(&self, ui: &Ui) -> bool {
@@ -260,6 +295,9 @@ impl GeneralChatLogic {
 
 impl ChromeLogic for GeneralChatLogic {
     fn tick(&mut self, ui: &mut Ui) {
+        if ui.resolution != self.resolution {
+            self.relayout(ui);
+        }
         let services = services(ui);
         let wanted = multiplayer_menu_open(ui);
         let now = ui.run_time();
@@ -301,14 +339,19 @@ impl ChromeLogic for GeneralChatLogic {
     }
 }
 
+/// Shows the title of the chat in the label `title`, truncated to its width.
+fn show_title(ui: &mut Ui, title: WidgetId) {
+    let font = ui.label(title).font.clone();
+    let text = ui.truncate_text(&font, &format!("General Chat - {}", irc::CHANNEL), ui.node(title).bounds.w);
+    ui.label(title).get_text = Some(Rc::new(move || text.clone()));
+}
+
 /// `GeneralChatLogic`'s constructor.
 pub fn create(ui: &mut Ui, widget: WidgetId) -> Rc<RefCell<dyn ChromeLogic>> {
     let panel = ui.child(widget, "GENERAL_CHAT_PANEL");
     ui.node_mut(panel).visible = false;
     let title = ui.child(panel, "TITLE");
-    let title_font = ui.label(title).font.clone();
-    let title_text = ui.truncate_text(&title_font, &format!("General Chat - {}", irc::CHANNEL), ui.node(title).bounds.w);
-    ui.label(title).get_text = Some(Rc::new(move || title_text.clone()));
+    show_title(ui, title);
     let display = ui.child(panel, "CHAT_DISPLAY");
     ui.remove_children(display);
     let user_list = ui.child(panel, "USER_LIST");
@@ -340,12 +383,14 @@ pub fn create(ui: &mut Ui, widget: WidgetId) -> Rc<RefCell<dyn ChromeLogic>> {
     }
     let logic = GeneralChatLogic {
         panel,
+        title,
         display,
         user_list,
         templates,
         user_template,
         seen: 0,
         users_shown: None,
+        resolution: ui.resolution,
     };
     let history: Vec<_> = services(ui).general_chat.borrow().lines.iter().cloned().collect();
     for line in &history {

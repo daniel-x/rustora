@@ -410,7 +410,14 @@ impl Ui {
         self.resolution = resolution;
         let root = self.root;
         self.node_mut(root).bounds = Rect::new(0, 0, resolution.0, resolution.1);
-        let mut pending: Vec<(WidgetId, bool)> = self.node(root).children.iter().map(|&c| (c, true)).collect();
+        self.relayout_children(root);
+    }
+
+    /// Evaluates the bounds of the descendants of `id` again after `id` changed its size: the sizes and positions
+    /// whose expressions use `WINDOW_*`, or `PARENT_*` of a parent that changed its size.
+    pub fn relayout_children(&mut self, id: WidgetId) {
+        let resolution = self.resolution;
+        let mut pending: Vec<(WidgetId, bool)> = self.node(id).children.iter().map(|&c| (c, true)).collect();
         while let Some((id, parent_resized)) = pending.pop() {
             let parent = self
                 .node(id)
