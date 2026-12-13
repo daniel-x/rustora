@@ -89,6 +89,8 @@ struct Lobby {
     /// The spectator client indices in the order they became spectators, so a client that moves to the spectators
     /// is listed last. C# lists them in session order, which is the join order.
     spectator_order: RefCell<Vec<i32>>,
+    /// rustora: the last map that the lobby installed on its own, once it showed up for download.
+    auto_installed: RefCell<Option<String>>,
 }
 
 impl Lobby {
@@ -118,6 +120,13 @@ impl Lobby {
         };
         let service = services(ui);
         let map = service.maps.borrow_mut().entry(&uid);
+        if map.status == MapStatus::DownloadAvailable
+            && service.settings.borrow().game.allow_downloading
+            && self.auto_installed.borrow().as_deref() != Some(uid.as_str())
+        {
+            *self.auto_installed.borrow_mut() = Some(uid.clone());
+            super::map_preview::install(ui, &uid);
+        }
         let previous = self.map.borrow().clone();
         if previous.as_ref().is_some_and(|m| Rc::ptr_eq(m, &map)) {
             return;
@@ -791,6 +800,7 @@ pub fn create(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs, logic_args: &[Mi
         notifications_seen: Cell::new(net.borrow().notifications.len()),
         connection_lost: Cell::new(false),
         spectator_order: RefCell::new(Vec::new()),
+        auto_installed: RefCell::new(None),
     });
 
     let game_starting = Rc::new(Cell::new(false));

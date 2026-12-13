@@ -158,7 +158,7 @@ impl ChromeLogic for MapPreviewLogic {
 }
 
 /// The `onSuccess` action of `MapPreview.Install` in the lobby.
-fn install(ui: &mut Ui, uid: &str) {
+pub(crate) fn install(ui: &mut Ui, uid: &str) {
     let on_success: Box<dyn FnOnce(&mut Ui)> = Box::new(|ui: &mut Ui| {
         let net = services(ui).net.clone();
         if net.borrow().local_client().is_some() {
