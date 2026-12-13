@@ -289,7 +289,9 @@ fn show_cursor(window: &Arc<Window>, cursor: Option<winit::window::Cursor>) {
     wasm_bindgen_futures::spawn_local(async move { apply() });
 }
 
-/// Connects the graphics device to the surface of `window`. A browser without a WebGPU adapter gets WebGL2.
+/// Connects the graphics device to the surface of `window`. A browser without a WebGPU adapter gets WebGL2. The
+/// argument `Launch.Gpu=<backends>` limits the backends to a comma separated list of wgpu names, e.g. `gl` for
+/// WebGL2 in a browser or `vulkan` natively.
 async fn connect_gpu(descriptor: wgpu::InstanceDescriptor, window: Arc<Window>, no_vsync: bool) -> Gpu {
     let instance = wgpu::util::new_instance_with_webgpu_detection(descriptor).await;
     let surface = instance.create_surface(window.clone()).expect("create surface");
@@ -300,6 +302,17 @@ async fn connect_gpu(descriptor: wgpu::InstanceDescriptor, window: Arc<Window>, 
         })
         .await
         .expect("graphics adapter");
+    let info = adapter.get_info();
+    log::info!(
+        "Graphics: {:?} on {} ({:?}, vendor {:#06x}, device {:#06x}), driver {} {}",
+        info.backend,
+        info.name,
+        info.device_type,
+        info.vendor,
+        info.device,
+        info.driver,
+        info.driver_info
+    );
     #[cfg(not(target_arch = "wasm32"))]
     let limits = wgpu::Limits::default();
     #[cfg(target_arch = "wasm32")]
@@ -334,7 +347,10 @@ impl App {
     /// arrives later through [`App::take_arriving_gpu`].
     fn create_gpu(&mut self, el: &ActiveEventLoop) {
         let window = create_window(el, self.size, self.fullscreen.clone());
-        let descriptor = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(el.owned_display_handle()));
+        let mut descriptor = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(el.owned_display_handle()));
+        if let Some(list) = self.args.iter().find_map(|a| a.strip_prefix("Launch.Gpu=")) {
+            descriptor.backends = wgpu::Backends::from_comma_list(list);
+        }
         let connect = connect_gpu(descriptor, window, self.no_vsync);
         #[cfg(not(target_arch = "wasm32"))]
         self.gpu_ready(rustora_render::pollster_block_on(connect));

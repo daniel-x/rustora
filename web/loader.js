@@ -387,7 +387,12 @@ async function main() {
   globalThis.rustoraFetchAsset = fetchAsset;
   globalThis.rustoraTransport = transport;
   status.remove();
-  wasm.run([...(mod === "ra" ? [] : ["Game.Mod=" + mod]), ...params.getAll("arg")]);
+  const gpu = params.get("gpu");
+  wasm.run([
+    ...(mod === "ra" ? [] : ["Game.Mod=" + mod]),
+    ...(gpu ? ["Launch.Gpu=" + (gpu === "webgl" ? "gl" : gpu)] : []),
+    ...params.getAll("arg"),
+  ]);
 }
 
 main().catch((e) => {
