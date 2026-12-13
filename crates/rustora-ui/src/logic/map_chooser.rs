@@ -35,6 +35,9 @@ struct Chooser {
     filter: MapVisibility,
     on_select: Option<OnSelectMap>,
     item_template: WidgetId,
+    /// rustora: the search state of the remote pool, shown after the last map of the Remote tab instead of below the
+    /// tabs, where it covered other widgets.
+    remote_status_template: WidgetId,
     remote_map_pool: Option<Vec<String>>,
     game_mode_dropdown: Option<WidgetId>,
     current_tab: Cell<MapClassification>,
@@ -116,6 +119,18 @@ impl Chooser {
             let item = self.map_item(ui, preview);
             ui.node_mut(item).cull_to = Some(panel);
             ui.add_child(panel, item);
+        }
+        if tab == MapClassification::Remote && self.searching.get() + self.unavailable.get() > 0 {
+            let status = ui.clone_widget(self.remote_status_template);
+            let scrollbar = ui.get::<crate::widgets::ScrollPanelWidget>(panel).scrollbar_width;
+            let spacing = ui.list(panel).item_spacing;
+            let width = ui.node(panel).bounds.w - scrollbar - 2 * spacing;
+            let bounds = &mut ui.node_mut(status).bounds;
+            bounds.x = 0;
+            bounds.y = 0;
+            bounds.w = width;
+            ui.node_mut(status).cull_to = Some(panel);
+            ui.add_child(panel, status);
         }
 
         if tab == self.current_tab.get() {
@@ -376,12 +391,16 @@ pub fn create(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<RefCell<dy
     let item_template = ui.child(widget, "MAP_TEMPLATE");
     let parent = ui.node(item_template).parent.expect("template parent");
     ui.node_mut(parent).children.retain(|&c| c != item_template);
+    let remote_status_template = ui.child(widget, "REMOTE_MAP_LABEL");
+    let parent = ui.node(remote_status_template).parent.expect("label parent");
+    ui.node_mut(parent).children.retain(|&c| c != remote_status_template);
 
     let this = Rc::new(Chooser {
         widget,
         filter,
         on_select,
         item_template,
+        remote_status_template,
         remote_map_pool,
         game_mode_dropdown: ui.find(widget, "GAMEMODE_FILTER"),
         current_tab: Cell::new(MapClassification::Unknown),
@@ -506,11 +525,7 @@ pub fn create(ui: &mut Ui, widget: WidgetId, args: &WidgetArgs) -> Rc<RefCell<dy
         );
     }));
 
-    let remote_label = ui.child(widget, "REMOTE_MAP_LABEL");
-    let a = this.clone();
-    ui.set_visible_fn(remote_label, move || {
-        a.remote_map_pool.is_some() && (a.searching.get() > 0 || a.unavailable.get() > 0)
-    });
+    let remote_label = this.remote_status_template;
     let searching_text = |n: i32| message_with(ui, "label-map-searching-count", &[("count", MessageArg::Number(n as i64))]);
     let unavailable_text = |n: i32| message_with(ui, "label-map-unavailable-count", &[("count", MessageArg::Number(n as i64))]);
     let pool_size = this.remote_map_pool.as_ref().map_or(0, Vec::len) as i32;
