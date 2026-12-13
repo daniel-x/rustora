@@ -119,7 +119,8 @@ pub fn map_query_uids(url: &str) -> Option<Vec<&str>> {
         .map(|list| list.split(',').collect())
 }
 
-fn is_map_uid(s: &str) -> bool {
+/// Whether `s` has the form of a map uid, 40 lowercase hex digits.
+pub fn is_map_uid(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 

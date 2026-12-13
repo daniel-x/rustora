@@ -25,6 +25,7 @@ base64 = "0.23"
 rsa = "0.9"
 rand = "0.8"
 rustora-client = { path = "../rustora-client" }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [lints]
 workspace = true

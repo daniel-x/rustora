@@ -24,6 +24,8 @@
 //! `--relay` lets web clients join game servers that browsers cannot reach, such as OpenRA servers, through the
 //! server's WebTransport path `/relay/<ip>:<port>`, but only servers that the master server lists (`relay`). The
 //! WebTransport endpoint stays open from one Server object to the next, so relayed games keep running.
+//! `--map-repository <url>` sets the map repository from which the server downloads a map that an admin chooses and
+//! that it does not have, `https://resource.openra.net/map/` by default; an empty URL disables the downloads.
 //! SIGTERM, SIGINT and SIGHUP end the server like the end of a dependent server's game, which closes the WebTransport
 //! sessions, so their clients notice at once; a second signal exits at once.
 
@@ -46,7 +48,7 @@ fn usage(problem: &str) -> ! {
          [--name <text>] [--password <text>] [--seed <int>] [--dependent] \
          [--enable-singleplayer] [--enable-sync-reports] [--disable-geoip] [--advertise-online] [--discover-nat-devices] [--require-authentication] [--profile-whitelist <id,id>] \
          [--profile-blacklist <id,id>] [--player-profile-url <url>] [--server-advertise-url <url>] \
-         [--idle-timeout <seconds>] [--dummy-player] [--disable-irc-advertisement] [--disable-web-transport] [--web-transport-certificate <pem> --web-transport-key <pem>] [--asset-proxy] [--relay]"
+         [--idle-timeout <seconds>] [--dummy-player] [--disable-irc-advertisement] [--disable-web-transport] [--web-transport-certificate <pem> --web-transport-key <pem>] [--asset-proxy] [--relay] [--map-repository <url>]"
     );
     std::process::exit(2);
 }
@@ -108,6 +110,7 @@ fn main() {
     let mut map_packages = Vec::new();
     let mut settings = ServerSettings {
         listen_port: DEFAULT_PORT,
+        map_repository: Some(rustora_net::web::MAP_REPOSITORY_URL.to_string()),
         ..ServerSettings::default()
     };
     let mut certificate = None;
@@ -150,6 +153,7 @@ fn main() {
             "--web-transport-key" => key = Some(PathBuf::from(value())),
             "--asset-proxy" => settings.asset_proxy = true,
             "--relay" => settings.relay = true,
+            "--map-repository" => settings.map_repository = Some(value()).filter(|url| !url.is_empty()),
             _ => usage(&format!("unknown argument {a}")),
         }
     }

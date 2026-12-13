@@ -342,7 +342,8 @@ fn sign(key: &RsaPrivateKey, data: &str) -> String {
 }
 
 /// A web server for one kind of answer; returns its URL and the requests as `first line` and body.
-fn start_http_stub(answer: String) -> (String, std::sync::mpsc::Receiver<(String, String)>) {
+fn start_http_stub(answer: impl Into<Vec<u8>>) -> (String, std::sync::mpsc::Receiver<(String, String)>) {
+    let answer: Vec<u8> = answer.into();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let (send, requests) = std::sync::mpsc::channel();
@@ -371,11 +372,9 @@ fn start_http_stub(answer: String) -> (String, std::sync::mpsc::Receiver<(String
             };
             let first = head.lines().next().unwrap_or("").to_string();
             let _ = send.send((first, body));
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
-                answer.len()
-            );
-            stream.write_all(reply.as_bytes()).unwrap();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", answer.len());
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(&answer).unwrap();
         }
     });
     (url, requests)
@@ -1433,4 +1432,62 @@ fn skirmish_setup_is_applied_when_the_host_joins() {
         .get("startingcash")
         .and_then(|o| o.value.clone());
     assert_eq!(cash.as_deref(), Some("10000"));
+}
+
+/// The map package `source` with the title `title`, which gives it a new uid, and that uid.
+fn retitled_map(source: &Path, title: &str) -> (Vec<u8>, String) {
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(source).unwrap()).unwrap();
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i).unwrap();
+        let name = file.name().unwrap().to_string();
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).unwrap();
+        if name == "map.yaml" {
+            let text = String::from_utf8(data).unwrap();
+            let lines: Vec<String> = text
+                .lines()
+                .map(|l| {
+                    if l.starts_with("Title:") {
+                        format!("Title: {title}")
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect();
+            data = (lines.join("\n") + "\n").into_bytes();
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(&data).unwrap();
+    }
+    let data = out.finish().unwrap().into_inner();
+    let package = rustora_fs::ZipPackage::from_bytes(data.clone(), "retitled.oramap").unwrap();
+    let uid = rustora_game::map::MapPackage::load(Arc::new(package)).unwrap().uid;
+    (data, uid)
+}
+
+#[test]
+fn admin_chooses_a_map_that_the_server_downloads_from_the_map_repository() {
+    let Some(engine) = engine_dir() else { return };
+    let (package, uid) = retitled_map(&engine.join("mods/ra/maps").join(MAP), "Downloaded Lord");
+    let (url, requests) = start_http_stub(package);
+    let server = start_server(&engine, &["--map-repository", &url]);
+    let mut admin = join(server.port);
+
+    admin.command(&format!("map {uid}"));
+    assert!(
+        admin.pump(VERSION, |c| c.lobby.global_settings.map.as_deref() == Some(uid.as_str())),
+        "{:?}",
+        admin.messages
+    );
+    assert!(admin.got("notification-searching-map"));
+    assert!(requests.recv().unwrap().0.starts_with(&format!("GET /{uid} ")));
+    let folder = server.support.join("maps/ra/release-20250330");
+    assert!(folder.join(format!("{uid}.oramap")).is_file());
+
+    let wrong = "0".repeat(40);
+    admin.command(&format!("map {wrong}"));
+    assert!(admin.pump(VERSION, |c| c.got("notification-unknown-map")));
+    assert_eq!(admin.lobby.global_settings.map.as_deref(), Some(uid.as_str()));
+    assert!(!folder.join(format!("{wrong}.oramap")).exists());
 }

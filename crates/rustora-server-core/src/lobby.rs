@@ -6,10 +6,11 @@
 
 use rustora_core::fieldloader::Color;
 use rustora_game::players::{make_slot, sync_client_to_player_reference};
+use rustora_net::assets::is_map_uid;
 use rustora_net::extensions::{self, BanTarget};
 use rustora_net::session::{Client, ClientState, LobbyOptionState, Session};
 
-use crate::server::{Server, ServerState, WHITE, sanitized_player_name};
+use crate::server::{MapQuery, Server, ServerState, WHITE, sanitized_player_name};
 
 fn parse_int(s: &str) -> Option<i32> {
     s.trim().parse().ok()
@@ -341,18 +342,55 @@ impl Server {
             self.send_fluent_message_to(conn, "notification-admin-change-map", &[]);
             return true;
         }
-        if self.map_pool.as_ref().is_some_and(|p| !p.contains(s)) || !self.game_mod.map_exists(s) {
+        if self.map_pool.as_ref().is_some_and(|p| !p.contains(s)) {
             self.send_fluent_message_to(conn, "notification-unknown-map", &[]);
             return true;
         }
-        match self.game_mod.map_info(s) {
+        if self.game_mod.map_exists(s) {
+            self.load_and_select_map(conn, client, s);
+        } else if self.settings.map_repository.is_some() && is_map_uid(s) {
+            self.send_fluent_message_to(conn, "notification-searching-map", &[]);
+            self.map_queries.push(MapQuery {
+                uid: s.to_string(),
+                player_index: conn,
+                last_map: self.lobby.global_settings.map.clone(),
+            });
+        } else {
+            self.send_fluent_message_to(conn, "notification-unknown-map", &[]);
+        }
+        true
+    }
+
+    fn load_and_select_map(&mut self, conn: i32, client: &Client, uid: &str) {
+        match self.game_mod.map_info(uid) {
             Ok(map) => self.select_map(conn, client, map),
             Err(e) => {
-                log::info!(target: "server", "Failed to load map {s}: {e}");
+                log::info!(target: "server", "Failed to load map {uid}: {e}");
                 self.send_fluent_message_to(conn, "notification-unknown-map", &[]);
             }
         }
-        true
+    }
+
+    /// The end of a [`MapQuery`]: selects the downloaded map at `package` unless the lobby left the map that the
+    /// query started on, like `SelectMap` after `QueryRemoteMapDetails`.
+    pub fn map_downloaded(&mut self, query: MapQuery, package: Result<std::path::PathBuf, String>) {
+        let result = package.and_then(|path| {
+            self.game_mod.add_downloaded_map(&path, &query.uid)?;
+            log::info!(target: "server", "Downloaded map {} to {}", query.uid, path.display());
+            Ok(())
+        });
+        let client = self.lobby.client_with_index(query.player_index).cloned();
+        let current = self.state == ServerState::WaitingPlayers && self.lobby.global_settings.map == query.last_map;
+        match (result, client) {
+            (Ok(()), Some(client)) if current => self.load_and_select_map(query.player_index, &client, &query.uid),
+            (Ok(()), _) => {}
+            (Err(e), client) => {
+                log::info!(target: "server", "Map {} not available from the map repository: {e}", query.uid);
+                if client.is_some() {
+                    self.send_fluent_message_to(query.player_index, "notification-unknown-map", &[]);
+                }
+            }
+        }
     }
 
     fn select_map(&mut self, conn: i32, client: &Client, map: std::rc::Rc<crate::mod_info::MapInfo>) {

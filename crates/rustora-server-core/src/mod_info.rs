@@ -158,6 +158,44 @@ impl ServerMod {
         self.scanned = true;
     }
 
+    /// The first map folder of the `User` class, where `MapPreview.Install` puts downloaded maps.
+    pub fn user_map_folder(&self) -> Option<PathBuf> {
+        let folders = &self.data.manifest.map_folders;
+        let (name, _) = folders.iter().find(|(_, classification)| *classification == "User")?;
+        let name = name.strip_prefix('~').unwrap_or(name);
+        Some(PathBuf::from(self.data.file_system.platform().resolve_path(name)))
+    }
+
+    /// Adds the downloaded package `path` in a map folder if it holds the map `uid` of a compatible mod, and deletes
+    /// the file otherwise.
+    pub fn add_downloaded_map(&mut self, path: &Path, uid: &str) -> Result<(), String> {
+        match self.check_downloaded_map(path, uid) {
+            Ok(entry) => {
+                self.maps.insert(uid.to_string(), entry);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(path);
+                Err(e)
+            }
+        }
+    }
+
+    fn check_downloaded_map(&self, path: &Path, uid: &str) -> Result<MapEntry, String> {
+        let name = path.display();
+        let (found, entry) =
+            load_map_package(&self.data, &path.to_string_lossy()).ok_or_else(|| format!("{name} is no map package in a map folder"))?;
+        if found != uid {
+            return Err(format!("{name} holds the map {found} instead of {uid}"));
+        }
+        let (_, map) = entry.open(&self.data).ok_or_else(|| format!("cannot read {name}"))?;
+        let requires = map.section("RequiresMod").map(|v| v.value_str().to_string());
+        if let Some(m) = requires.filter(|m| !self.data.manifest.map_compatibility.contains(m)) {
+            return Err(format!("{name} is a map of the mod {m}"));
+        }
+        Ok(entry)
+    }
+
     /// The package file of the known map `uid`, `None` for an unknown map or a map folder.
     pub fn map_file(&self, uid: &str) -> Option<PathBuf> {
         let entry = self.maps.get(uid)?;

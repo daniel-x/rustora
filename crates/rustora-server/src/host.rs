@@ -305,6 +305,15 @@ impl Host {
                 let _ = events.send(Event::Authenticated { player_index, profile });
             });
         }
+        for query in std::mem::take(&mut self.server.map_queries) {
+            let events = self.server.events_sender();
+            let folder = self.server.game_mod.user_map_folder();
+            let repository = self.server.settings.map_repository.clone().unwrap_or_default();
+            std::thread::spawn(move || {
+                let package = map_files::download_map(&repository, &query.uid, folder);
+                let _ = events.send(Event::Run(Box::new(move |server| server.map_downloaded(query, package))));
+            });
+        }
         if self.server.state != ServerState::WaitingPlayers {
             self.accepting.store(false, Ordering::Relaxed);
         }

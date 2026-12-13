@@ -120,6 +120,9 @@ pub struct ServerSettings {
     pub relay: bool,
     /// rustora: a lobby without human players shows the virtual player Dummy to the master server, see `dummy`.
     pub dummy_player: bool,
+    /// `QueryMapRepository` with the URL of `WebServices.MapRepository`: an admin may choose a map that the server
+    /// does not have, which the server process then downloads from there, see [`MapQuery`].
+    pub map_repository: Option<String>,
 }
 
 impl Default for ServerSettings {
@@ -161,6 +164,7 @@ impl Default for ServerSettings {
             asset_proxy: false,
             relay: false,
             dummy_player: false,
+            map_repository: None,
         }
     }
 }
@@ -311,6 +315,16 @@ impl ProfileLookup {
     }
 }
 
+/// The map that an admin chose and that the server process downloads from the map repository into
+/// [`ServerMod::user_map_folder`]. It passes the path of the package or an error to [`Server::map_downloaded`].
+#[derive(Clone, Debug)]
+pub struct MapQuery {
+    pub uid: String,
+    pub player_index: i32,
+    /// The map of the lobby when the admin chose the new one. A later choice cancels this one.
+    pub last_map: Option<String>,
+}
+
 /// The WebTransport session that the server process offers in the `HandshakeRequest` to TCP clients: its UDP port and
 /// the hash of a self-signed certificate, `None` for one that a certificate authority signed.
 #[derive(Clone, Debug)]
@@ -373,12 +387,15 @@ pub struct Server {
     /// The banned player names whose later joins also ban the address of the joining client, set with
     /// `kick <index> <temp ban> True True`, a rustora extension.
     pub auto_ban_ips_by_nickname: Vec<String>,
-    /// `MapPool`: the maps an independent server offers. Other servers offer every map.
+    /// `MapPool`: the maps an independent server offers, its lobby maps unless `MapPool` or a map repository is
+    /// set. Other servers offer every map.
     pub map_pool: Option<IndexSet<String>>,
     pub vote_kick: VoteKickTracker,
     pending_authentication: HashMap<i32, Client>,
     /// The profile lookups that the server process runs, see [`ProfileLookup`]. Without one, nobody authenticates.
     pub profile_lookups: Vec<ProfileLookup>,
+    /// The map downloads that the server process runs, see [`MapQuery`].
+    pub map_queries: Vec<MapQuery>,
     /// The WebTransport offer of the server process to its TCP clients, see [`WebTransportOffer`].
     pub web_transport_offer: Option<WebTransportOffer>,
     /// When the lobby or the state of the game changed last, in [`Server::run_time`] milliseconds, for the
@@ -452,6 +469,7 @@ impl Server {
 
         let map_pool: Option<IndexSet<String>> = match (independent, settings.map_pool.is_empty()) {
             (false, _) => None,
+            (true, true) if settings.map_repository.is_some() => None,
             (true, true) => Some(game_mod.lobby_maps().into_iter().collect()),
             (true, false) => Some(settings.map_pool.iter().filter(|m| game_mod.map_exists(m)).cloned().collect()),
         };
@@ -514,6 +532,7 @@ impl Server {
             vote_kick: VoteKickTracker::default(),
             pending_authentication: HashMap::default(),
             profile_lookups: Vec::new(),
+            map_queries: Vec::new(),
             web_transport_offer: None,
             lobby_changed_at: 0,
             world_players: Vec::new(),

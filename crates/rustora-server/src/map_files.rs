@@ -21,6 +21,10 @@ const MAX_SENDS: usize = 10;
 
 static SENDING: AtomicUsize = AtomicUsize::new(0);
 
+/// The map downloads of the process so far, for unique names of their partial files in map folders that several
+/// server processes share.
+static DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
+
 /// The server's own answer to a map request.
 pub enum Answer {
     /// The package file of the requested map.
@@ -102,6 +106,33 @@ fn send_file(remote: SocketAddr, path: &Path, mut response: impl Write) {
         }
     };
     log::info!(target: "server", "Map file {name} for {remote}: {result}");
+}
+
+/// `MapPreview.Install` for a server: downloads the map `uid` from the map repository `repository` into the map folder
+/// `folder`
+/// and returns the path of the package. The file name comes from the answer, or is `<uid>.oramap` if that name is
+/// taken.
+pub fn download_map(repository: &str, uid: &str, folder: Option<PathBuf>) -> Result<PathBuf, String> {
+    let folder = folder.ok_or("the mod has no user map folder")?;
+    let url = format!("{repository}{uid}");
+    let (name, data) = rustora_net::web::download_file(&url, &|_, _| {}).map_err(|e| format!("{url}: {e:?}"))?;
+    if data.len() as u64 > MAX_MAP_SIZE {
+        return Err(format!("{url}: {} bytes", data.len()));
+    }
+    let name = name
+        .as_deref()
+        .and_then(|n| Path::new(n).file_name()?.to_str())
+        .filter(|n| n.ends_with(".oramap"))
+        .map(str::to_string)
+        .filter(|n| !folder.join(n).exists())
+        .unwrap_or_else(|| format!("{uid}.oramap"));
+    std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let n = DOWNLOADS.fetch_add(1, Ordering::Relaxed);
+    let part = folder.join(format!(".{uid}.{}.{n}.part", std::process::id()));
+    let path = folder.join(name);
+    std::fs::write(&part, &data).map_err(|e| format!("{}: {e}", part.display()))?;
+    std::fs::rename(&part, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
 }
 
 #[cfg(test)]
