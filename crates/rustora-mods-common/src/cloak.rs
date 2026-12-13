@@ -2,7 +2,6 @@
 // Copyright (c) The rustora authors. Ported from OpenRA, Copyright (c) The OpenRA Developers and Contributors.
 
 //! Port of `Traits/Cloak.cs` and `Traits/DetectCloaked.cs`. Rendering, sounds and cloak effects are left out.
-//! `INotifySupportPower` is not wired yet.
 
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
@@ -153,6 +152,7 @@ register_traits!(
     INotifyDemolition,
     INotifyInfiltration,
     INotifyAttack,
+    crate::support_powers::INotifySupportPower,
     rustora_engine::render::IRenderModifier,
     IVisibilityModifier,
     IRadarColorModifier,
@@ -397,6 +397,14 @@ impl INotifyAttack for Cloak {
     }
 
     fn preparing_attack(&self, _self_: &ActorRef, _target: &Target, _a: &Armament, _barrel: &Barrel) {}
+}
+
+impl crate::support_powers::INotifySupportPower for Cloak {
+    fn charged(&self, _self_: &ActorRef) {}
+
+    fn activated(&self, _self_: &ActorRef) {
+        self.uncloak_on(UncloakType::SupportPower);
+    }
 }
 
 impl INotifyDamage for Cloak {
