@@ -105,6 +105,8 @@ pub struct ServerSettings {
     /// rustora: the milliseconds after which a multiplayer server drops a client that sent no order in the lobby.
     /// The client gets a warning a minute before, or halfway for timeouts below two minutes. 0 disables it.
     pub idle_timeout: u64,
+    /// rustora: an online multiplayer server also advertises its game in the IRC channel of the game lists.
+    pub irc_advertisement: bool,
     /// rustora: a multiplayer server also accepts WebTransport clients on the UDP port with the number of its TCP port.
     pub enable_web_transport: bool,
     /// rustora: PEM files of the WebTransport certificate chain and its key, which a certificate authority signed.
@@ -152,6 +154,7 @@ impl Default for ServerSettings {
             nat_port_mapping_lifetime: 36000,
             initial_lobby: InitialLobby::Plain,
             idle_timeout: 30 * 60 * 1000,
+            irc_advertisement: true,
             enable_web_transport: true,
             web_transport_certificate: None,
             asset_proxy: false,

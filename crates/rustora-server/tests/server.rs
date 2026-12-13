@@ -1262,7 +1262,14 @@ fn advertising_posts_the_game_and_its_changes() {
     let (url, requests) = start_http_stub(String::new());
     let server = start_server(
         &engine,
-        &["--advertise-online", "--server-advertise-url", &url, "--name", "Stub Game"],
+        &[
+            "--advertise-online",
+            "--disable-irc-advertisement",
+            "--server-advertise-url",
+            &url,
+            "--name",
+            "Stub Game",
+        ],
     );
     let port = server.port;
     let timeout = Duration::from_secs(60);
@@ -1288,7 +1295,16 @@ fn advertising_posts_the_game_and_its_changes() {
 fn the_dummy_player_greets_the_first_human_and_returns_to_an_empty_lobby() {
     let Some(engine) = engine_dir() else { return };
     let (url, requests) = start_http_stub(String::new());
-    let server = start_server(&engine, &["--advertise-online", "--server-advertise-url", &url, "--dummy-player"]);
+    let server = start_server(
+        &engine,
+        &[
+            "--advertise-online",
+            "--disable-irc-advertisement",
+            "--server-advertise-url",
+            &url,
+            "--dummy-player",
+        ],
+    );
     let timeout = Duration::from_secs(60);
     let (_, body) = requests.recv_timeout(timeout).unwrap();
     assert!(body.contains("\tName: Dummy\n"), "{body}");

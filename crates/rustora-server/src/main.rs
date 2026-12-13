@@ -46,7 +46,7 @@ fn usage(problem: &str) -> ! {
          [--name <text>] [--password <text>] [--seed <int>] [--dependent] \
          [--enable-singleplayer] [--enable-sync-reports] [--disable-geoip] [--advertise-online] [--discover-nat-devices] [--require-authentication] [--profile-whitelist <id,id>] \
          [--profile-blacklist <id,id>] [--player-profile-url <url>] [--server-advertise-url <url>] \
-         [--idle-timeout <seconds>] [--dummy-player] [--disable-web-transport] [--web-transport-certificate <pem> --web-transport-key <pem>] [--asset-proxy] [--relay]"
+         [--idle-timeout <seconds>] [--dummy-player] [--disable-irc-advertisement] [--disable-web-transport] [--web-transport-certificate <pem> --web-transport-key <pem>] [--asset-proxy] [--relay]"
     );
     std::process::exit(2);
 }
@@ -144,6 +144,7 @@ fn main() {
                 settings.idle_timeout = seconds * 1000;
             }
             "--dummy-player" => settings.dummy_player = true,
+            "--disable-irc-advertisement" => settings.irc_advertisement = false,
             "--disable-web-transport" => settings.enable_web_transport = false,
             "--web-transport-certificate" => certificate = Some(PathBuf::from(value())),
             "--web-transport-key" => key = Some(PathBuf::from(value())),

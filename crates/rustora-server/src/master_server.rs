@@ -202,7 +202,7 @@ impl MasterServerPinger {
     /// Keeps the IRC connection up while the game is advertised online, answers queries, and sends the pending
     /// advertisement once the rate limit allows.
     fn irc_tick(&mut self, server: &Server) {
-        if !server.settings.advertise_online || !self.is_multiplayer {
+        if !server.settings.advertise_online || !server.settings.irc_advertisement || !self.is_multiplayer {
             return;
         }
         let now = server.run_time();
