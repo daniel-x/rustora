@@ -367,7 +367,21 @@ function handlePageKeys() {
   );
 }
 
+// Writes uncaught errors and rejections to the console, which Firefox can copy to its standard output. A JavaScript
+// exception that passes through the game code leaves it in a broken state, and later errors only show the follow-up.
+function logUncaughtErrors() {
+  window.addEventListener("error", (e) => {
+    const where = e.filename ? " at " + e.filename + ":" + e.lineno + ":" + e.colno : "";
+    console.error("Uncaught error: " + e.message + where + (e.error && e.error.stack ? "\n" + e.error.stack : ""));
+  });
+  window.addEventListener("unhandledrejection", (e) => {
+    const reason = e.reason;
+    console.error("Unhandled rejection: " + reason + (reason && reason.stack ? "\n" + reason.stack : ""));
+  });
+}
+
 async function main() {
+  logUncaughtErrors();
   resumeAudioOnInput();
   handlePageKeys();
   wasm = await import("./rustora_web.js");

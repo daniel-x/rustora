@@ -95,6 +95,8 @@ pub enum Skip {
     Hidden,
     /// The frame holds only the uploads of ticks whose build was skipped.
     NoDraws,
+    /// The frame was built for another surface size, before a resize reached the client.
+    Resized,
 }
 
 /// What the window did with a [`Frame`].
@@ -177,7 +179,8 @@ impl Surface {
     }
 
     /// Executes `frame` on the next surface texture and presents it. `pre_present` runs right before the present.
-    /// Without a surface texture only the uploads run, and the surface is configured anew.
+    /// Without a surface texture only the uploads run, and the surface is configured anew. A frame of another size
+    /// than the surface texture runs only its uploads too, since its clip rectangles may lie outside the texture.
     pub fn present(&mut self, frame: Frame, pre_present: impl FnOnce()) -> Presented {
         let start = Instant::now();
         let texture = match self.surface.get_current_texture() {
@@ -188,6 +191,10 @@ impl Surface {
                 return report;
             }
         };
+        if frame.size != (texture.texture.width(), texture.texture.height()) {
+            drop(texture);
+            return self.skip(frame, Skip::Resized);
+        }
         let view = texture.texture.create_view(&Default::default());
         let screenshot = self.read_back(&frame);
         if screenshot.is_some() {

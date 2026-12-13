@@ -291,7 +291,7 @@ fn show_cursor(window: &Arc<Window>, cursor: Option<winit::window::Cursor>) {
 
 /// Connects the graphics device to the surface of `window`. A browser without a WebGPU adapter gets WebGL2. The
 /// argument `Launch.Gpu=<backends>` limits the backends to a comma separated list of wgpu names, e.g. `gl` for
-/// WebGL2 in a browser or `vulkan` natively.
+/// WebGL2 in a browser or `vulkan` natively. Validation errors of the device are logged instead of ending the game.
 async fn connect_gpu(descriptor: wgpu::InstanceDescriptor, window: Arc<Window>, no_vsync: bool) -> Gpu {
     let instance = wgpu::util::new_instance_with_webgpu_detection(descriptor).await;
     let surface = instance.create_surface(window.clone()).expect("create surface");
@@ -322,6 +322,7 @@ async fn connect_gpu(descriptor: wgpu::InstanceDescriptor, window: Arc<Window>, 
         ..Default::default()
     };
     let (device, queue) = adapter.request_device(&descriptor).await.expect("graphics device");
+    device.on_uncaptured_error(Arc::new(|e: wgpu::Error| log::error!("Graphics error: {e}")));
     let size = window.inner_size();
     let mut config = surface
         .get_default_config(&adapter, size.width.max(1), size.height.max(1))
