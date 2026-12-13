@@ -202,6 +202,47 @@ enum Output {
     #[cfg(not(target_os = "linux"))]
     Stream(cpal::Stream),
     File(FileWriter),
+    /// The web page pulls the mixed samples through [`mix_page`].
+    #[cfg(target_arch = "wasm32")]
+    Page,
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    /// The sample rate of the audio output of the web page, and the mixer that feeds it once the game opened it.
+    static PAGE_OUTPUT: std::cell::RefCell<Option<(u32, Option<Arc<Mutex<Mixer>>>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Lets [`MixerDevice::open`] mix for an audio output of the web page at `sample_rate` instead of opening cpal's
+/// WebAudio stream. The page queues the samples ahead in an `AudioWorklet`, so a busy main thread does not interrupt
+/// the sound.
+#[cfg(target_arch = "wasm32")]
+pub fn set_page_output(sample_rate: u32) {
+    PAGE_OUTPUT.set(Some((sample_rate, None)));
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for MixerDevice {
+    fn drop(&mut self) {
+        if matches!(self._output, Output::Page) {
+            PAGE_OUTPUT.with_borrow_mut(|page| {
+                if let Some((_, mixer)) = page {
+                    *mixer = None;
+                }
+            });
+        }
+    }
+}
+
+/// Fills `out` with the next interleaved samples of `channels` channels for the audio output of the web page, or with
+/// silence before the game opened it.
+#[cfg(target_arch = "wasm32")]
+pub fn mix_page(out: &mut [f32], channels: usize) {
+    let mixer = PAGE_OUTPUT.with_borrow(|page| page.as_ref().and_then(|(_, mixer)| mixer.clone()));
+    match mixer {
+        Some(mixer) => lock(&mixer).mix(out, channels),
+        None => out.fill(0.0),
+    }
 }
 
 impl MixerDevice {
@@ -222,9 +263,19 @@ impl MixerDevice {
         }
     }
 
-    /// Opens the default output device. `None` when there is none or it fails, and the game then runs silently.
+    /// Opens the default output device. `None` when there is none or it fails, and the game then runs silently. In a
+    /// web page with an output of its own, see [`set_page_output`], the mixer feeds that one.
     #[cfg(not(target_os = "linux"))]
     pub fn open() -> Option<MixerDevice> {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(rate) = PAGE_OUTPUT.with_borrow(|page| page.as_ref().map(|(rate, _)| *rate)) {
+            let mixer = Arc::new(Mutex::new(Mixer::new(rate)));
+            PAGE_OUTPUT.set(Some((rate, Some(mixer.clone()))));
+            return Some(MixerDevice {
+                mixer,
+                _output: Output::Page,
+            });
+        }
         let device = cpal::default_host().default_output_device()?;
         let supported = match device.default_output_config() {
             Ok(c) => c,

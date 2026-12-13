@@ -3185,6 +3185,7 @@ dependencies = [
  "js-sys",
  "log",
  "rustora-app",
+ "rustora-audio",
  "rustora-core",
  "rustora-net",
  "wasm-bindgen",

@@ -44,6 +44,26 @@ extern "C" {
     fn transport_max_datagram_size(session: u32) -> u32;
     #[wasm_bindgen(js_namespace = rustoraTransport, js_name = close)]
     fn transport_close(session: u32);
+
+    /// The text of the last paste into the page, or the last text the game copied.
+    #[wasm_bindgen(js_namespace = rustoraClipboard, js_name = get)]
+    fn clipboard_get() -> String;
+    /// Keeps `text` for pasting, and writes it to the system clipboard where the browser allows.
+    #[wasm_bindgen(js_namespace = rustoraClipboard, js_name = set)]
+    fn clipboard_set(text: &str);
+}
+
+/// The clipboard of the page, `rustoraClipboard`, which gets the text of pastes into the page.
+struct PageClipboard;
+
+impl rustora_app::Clipboard for PageClipboard {
+    fn get(&self) -> String {
+        clipboard_get()
+    }
+
+    fn set(&self, text: &str) {
+        clipboard_set(text);
+    }
 }
 
 /// The WebTransport sessions of the game, which `rustoraTransport` of the page carries.
@@ -142,6 +162,19 @@ fn start() {
     std::panic::set_hook(Box::new(|info| web_sys::console::error_1(&JsValue::from(info.to_string()))));
 }
 
+/// Mixes the game audio for an audio output of the page at `sample_rate` instead of cpal's WebAudio stream. Called
+/// before [`run`].
+#[wasm_bindgen]
+pub fn set_audio_output(sample_rate: u32) {
+    rustora_audio::set_page_output(sample_rate);
+}
+
+/// Fills `out` with the next interleaved samples of `channels` channels of the game audio.
+#[wasm_bindgen]
+pub fn mix_audio(out: &mut [f32], channels: u32) {
+    rustora_audio::mix_page(out, channels as usize);
+}
+
 /// Adds a file below the engine directory (`/engine/...`) or the support directory (`/support/...`).
 #[wasm_bindgen]
 pub fn add_file(path: &str, data: Vec<u8>) {
@@ -179,5 +212,6 @@ pub fn run(args: Vec<String>) {
     rustora_net::assets::set_fetcher(std::rc::Rc::new(fetch_through_page));
     rustora_net::web::set_fetcher(std::rc::Rc::new(fetch_with_page));
     rustora_net::webtransport::set_page(std::rc::Rc::new(PageTransport));
+    rustora_app::set_page_clipboard(std::rc::Rc::new(PageClipboard));
     rustora_app::window::run(Path::new(ENGINE_DIR), SUPPORT_DIR, None, &args);
 }

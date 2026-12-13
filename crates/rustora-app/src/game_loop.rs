@@ -27,10 +27,8 @@
 //! for events, and waits no longer than [`GameLoop::next_wake`].
 
 use rustora_core::hash::{HashMap, HashSet};
-#[cfg(not(target_arch = "wasm32"))]
 use std::cell::RefCell;
 use std::path::PathBuf;
-#[cfg(not(target_arch = "wasm32"))]
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 #[cfg(not(target_arch = "wasm32"))]
@@ -42,7 +40,6 @@ use rustora_render::Renderer;
 use rustora_ui::cursor::CursorImage;
 use rustora_ui::input::{KeyEvent as UiKeyEvent, KeyInput, Modifiers, MouseButton, MouseEvent, MouseInput, TapHistory};
 use rustora_ui::widget::AppRequest;
-#[cfg(not(target_arch = "wasm32"))]
 use rustora_ui::widget::Clipboard;
 use winit::event::{ElementState, KeyEvent, MouseButton as WinitButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::EventLoopProxy;
@@ -187,6 +184,17 @@ pub fn build(start: Start, tx: Sender<ToMain>, proxy: EventLoopProxy<Wake>) -> G
     GameLoop::new(start, MainLink { tx, proxy })
 }
 
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static PAGE_CLIPBOARD: RefCell<Option<Rc<dyn Clipboard>>> = const { RefCell::new(None) };
+}
+
+/// Sets the clipboard of the web page, which the client uses instead of one inside the process.
+#[cfg(target_arch = "wasm32")]
+pub fn set_page_clipboard(clipboard: Rc<dyn Clipboard>) {
+    PAGE_CLIPBOARD.set(Some(clipboard));
+}
+
 /// The system clipboard. It is empty and ignores writes where the system offers none.
 #[cfg(not(target_arch = "wasm32"))]
 struct SystemClipboard(RefCell<Option<arboard::Clipboard>>);
@@ -275,6 +283,10 @@ impl GameLoop {
         #[cfg(not(target_arch = "wasm32"))]
         {
             client.ui.clipboard = Rc::new(SystemClipboard(RefCell::new(arboard::Clipboard::new().ok())));
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(clipboard) = PAGE_CLIPBOARD.with_borrow(Clone::clone) {
+            client.ui.clipboard = clipboard;
         }
         client.logic_tick();
         let now = Instant::now();
@@ -494,7 +506,10 @@ impl GameLoop {
         if let Some(name) = key_name(&key_without_modifiers(event), event.location) {
             self.key_press(event.state, name, event.repeat);
         }
+        let m = self.modifiers;
+        let command = (m.ctrl || m.meta) && !m.alt;
         if event.state == ElementState::Pressed
+            && !command
             && let Some(text) = text_with_all_modifiers(event).filter(|t| !t.chars().any(char::is_control))
         {
             self.client.ui.handle_text(text);

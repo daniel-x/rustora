@@ -313,18 +313,153 @@ function resumeAudioOnInput() {
   }
 }
 
-// Switches the page between fullscreen and a window.
-function toggleFullscreen() {
-  if (document.fullscreenElement) {
-    document.exitFullscreen().catch(() => {});
-  } else {
-    document.documentElement.requestFullscreen().catch((e) => console.warn("No fullscreen: " + e));
+// The audio thread side of the game audio: plays the queued chunks of interleaved stereo samples, and silence when
+// the queue runs dry, and reports the played frames back.
+const AUDIO_WORKLET = `
+class RustoraOutput extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.chunks = [];
+    this.offset = 0;
+    this.port.onmessage = (event) => this.chunks.push(event.data);
+  }
+  process(inputs, outputs) {
+    const out = outputs[0];
+    const frames = out[0].length;
+    let played = 0;
+    while (played < frames && this.chunks.length > 0) {
+      const chunk = this.chunks[0];
+      for (let c = 0; c < out.length; c++) {
+        out[c][played] = chunk[2 * this.offset + Math.min(c, 1)];
+      }
+      played++;
+      this.offset++;
+      if (2 * this.offset >= chunk.length) {
+        this.chunks.shift();
+        this.offset = 0;
+      }
+    }
+    if (played > 0) {
+      this.port.postMessage(played);
+    }
+    return true;
+  }
+}
+registerProcessor("rustora-output", RustoraOutput);
+`;
+
+// The audio output of the game: the main thread mixes ahead into the queue of an AudioWorklet, 0.2 s while the page
+// is visible and 1.5 s while it is hidden, when browsers slow down its timers. A main thread that is busy for less
+// than that leaves the sound intact. Without AudioWorklet the game uses its own WebAudio output.
+async function startAudio() {
+  if (!globalThis.AudioContext || !globalThis.AudioWorkletNode) {
+    return;
+  }
+  try {
+    const context = new AudioContext();
+    const url = URL.createObjectURL(new Blob([AUDIO_WORKLET], { type: "text/javascript" }));
+    await context.audioWorklet.addModule(url);
+    const node = new AudioWorkletNode(context, "rustora-output", { numberOfInputs: 0, outputChannelCount: [2] });
+    node.connect(context.destination);
+    let queued = 0;
+    node.port.onmessage = (event) => {
+      queued = Math.max(0, queued - event.data);
+    };
+    const chunk = 1024;
+    const pump = () => {
+      if (context.state !== "running") {
+        return;
+      }
+      const ahead = document.hidden ? 1.5 : 0.2;
+      while (queued < context.sampleRate * ahead) {
+        const samples = new Float32Array(2 * chunk);
+        wasm.mix_audio(samples, 2);
+        node.port.postMessage(samples, [samples.buffer]);
+        queued += chunk;
+      }
+    };
+    setInterval(pump, 20);
+    wasm.set_audio_output(context.sampleRate);
+  } catch (e) {
+    console.warn("No AudioWorklet output, using WebAudio buffers: " + e);
   }
 }
 
+// Whether the page itself is leaving fullscreen, not the browser on Esc.
+let leavingFullscreen = false;
+
+// Switches the page between fullscreen and a window. In fullscreen, browsers with the Keyboard Lock API (Chrome)
+// hand Esc to the game; holding Esc leaves fullscreen there.
+function toggleFullscreen() {
+  if (document.fullscreenElement) {
+    leavingFullscreen = true;
+    document.exitFullscreen().catch(() => {});
+  } else {
+    document.documentElement
+      .requestFullscreen()
+      .then(() => navigator.keyboard && navigator.keyboard.lock(["Escape"]))
+      .catch((e) => console.warn("No fullscreen: " + e));
+  }
+}
+
+// Sends a key press and release to the game canvas, as if typed.
+function sendKey(key, code, modifiers) {
+  const canvas = document.querySelector("canvas");
+  if (!canvas) {
+    return;
+  }
+  for (const type of ["keydown", "keyup"]) {
+    canvas.dispatchEvent(new KeyboardEvent(type, { key, code, bubbles: true, cancelable: true, ...modifiers }));
+  }
+}
+
+// Browsers without the Keyboard Lock API (Firefox) take Esc to leave fullscreen and keep it from the page. When the
+// page leaves fullscreen without asking for it, the game gets the Esc.
+function passEscapeOnFullscreenExit() {
+  document.addEventListener("fullscreenchange", () => {
+    if (document.fullscreenElement) {
+      return;
+    }
+    const asked = leavingFullscreen;
+    leavingFullscreen = false;
+    if (!asked && !(navigator.keyboard && navigator.keyboard.lock)) {
+      sendKey("Escape", "Escape", {});
+    }
+  });
+}
+
+// The clipboard of the game: the text of the last paste into the page, or the last text the game copied, which also
+// goes to the system clipboard where the browser allows.
+const rustoraClipboard = {
+  text: "",
+  get() {
+    return this.text;
+  },
+  set(text) {
+    this.text = text;
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(text).catch(() => {});
+    }
+  },
+};
+
+// Ctrl+V (Cmd+V) reaches the game through the paste event of the browser: the key press is kept from the game, whose
+// canvas would prevent the paste, and the pasted text goes to the game clipboard before the game gets the key press.
+function handlePaste() {
+  window.addEventListener(
+    "paste",
+    (event) => {
+      event.preventDefault();
+      rustoraClipboard.text = event.clipboardData ? event.clipboardData.getData("text/plain") : "";
+      sendKey("v", "KeyV", { ctrlKey: true });
+    },
+    { capture: true },
+  );
+}
+
 // Keeps the keys of the page and the browser from the game, which takes all key events of its canvas and prevents
-// their default actions: Alt+Enter toggles fullscreen, and Ctrl+L (Cmd+L) focuses the address bar as usual. The key
-// releases of these keys stay from the game too.
+// their default actions: Alt+Enter toggles fullscreen, Ctrl+L (Cmd+L) focuses the address bar as usual, and Ctrl+V
+// (Cmd+V) pastes, see handlePaste. The key releases of these keys stay from the game too.
 function handlePageKeys() {
   const held = new Set();
   const pageKey = (event) => {
@@ -336,12 +471,15 @@ function handlePageKeys() {
     if (command && !event.altKey && !event.shiftKey && key === "l") {
       return "browser";
     }
+    if (command && !event.altKey && key === "v") {
+      return "paste";
+    }
     return null;
   };
   window.addEventListener(
     "keydown",
     (event) => {
-      const action = pageKey(event);
+      const action = event.isTrusted ? pageKey(event) : null;
       if (!action) {
         return;
       }
@@ -359,7 +497,7 @@ function handlePageKeys() {
   window.addEventListener(
     "keyup",
     (event) => {
-      if (held.delete(event.code)) {
+      if (event.isTrusted && held.delete(event.code)) {
         event.stopPropagation();
       }
     },
@@ -384,6 +522,8 @@ async function main() {
   logUncaughtErrors();
   resumeAudioOnInput();
   handlePageKeys();
+  handlePaste();
+  passEscapeOnFullscreenExit();
   wasm = await import("./rustora_web.js");
   await wasm.default({ module_or_path: await download("rustora_web_bg.wasm", "Downloading the game") });
   const root = await opfsRoot();
@@ -400,6 +540,8 @@ async function main() {
   globalThis.rustoraFetch = rustoraFetch;
   globalThis.rustoraFetchAsset = fetchAsset;
   globalThis.rustoraTransport = transport;
+  globalThis.rustoraClipboard = rustoraClipboard;
+  await startAudio();
   status.remove();
   const gpu = params.get("gpu");
   wasm.run([

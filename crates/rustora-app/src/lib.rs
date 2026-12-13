@@ -18,3 +18,8 @@ mod snapshot;
 mod sprites;
 mod ui_sprites;
 pub mod window;
+
+#[cfg(target_arch = "wasm32")]
+pub use game_loop::set_page_clipboard;
+#[cfg(target_arch = "wasm32")]
+pub use rustora_ui::widget::Clipboard;
