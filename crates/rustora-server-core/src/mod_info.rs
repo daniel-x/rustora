@@ -13,6 +13,7 @@ use std::sync::Arc;
 use rustora_core::hash::IndexMap;
 use rustora_core::miniyaml::{MiniYaml, MiniYamlNode, nodes_to_string};
 use rustora_fs::{Package, Platform};
+use rustora_game::fluent::MessageArg;
 pub use rustora_game::lobby_rules::{GameSpeed, MAP_STATUS_UNSAFE_CUSTOM_RULES, MapInfo};
 use rustora_game::lobby_rules::{MAP_STATUS_INCOMPATIBLE, ModLobbyRules, custom_rules_error};
 use rustora_game::map::MapPackage;
@@ -114,6 +115,11 @@ impl ServerMod {
     /// The text of a mod Fluent message without arguments, or the key if unknown.
     pub fn message(&self, key: &str) -> String {
         self.rules.message(key)
+    }
+
+    /// The text of a mod Fluent message with the arguments `args`, or the key if unknown.
+    pub fn message_with(&self, key: &str, args: &[(&str, MessageArg)]) -> String {
+        self.rules.message_with(key, args)
     }
 
     fn ensure_scanned(&mut self) {

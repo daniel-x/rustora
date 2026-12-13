@@ -12,6 +12,7 @@ rustora-fs = { path = "../rustora-fs" }
 rustora-net = { path = "../rustora-net" }
 log = "0.4"
 indexmap = "2"
+fluent-bundle = "0.16"
 thiserror = "2"
 sha1 = "0.11"
 

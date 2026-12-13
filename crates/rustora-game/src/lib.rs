@@ -5,6 +5,7 @@
 
 pub mod actor_yaml;
 pub mod color_picker;
+pub mod fluent;
 pub mod lobby_rules;
 pub mod manifest;
 pub mod map;

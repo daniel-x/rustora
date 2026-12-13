@@ -11,7 +11,7 @@ pub mod chrome;
 pub mod command_orders;
 pub mod cursor;
 pub mod draw;
-pub mod fluent;
+pub use rustora_game::fluent;
 pub mod font;
 pub mod geoip;
 pub mod hotkeys;

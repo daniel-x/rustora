@@ -3001,6 +3001,7 @@ dependencies = [
 name = "rustora-game"
 version = "0.1.16"
 dependencies = [
+ "fluent-bundle",
  "indexmap",
  "log",
  "rustora-core",
@@ -3158,7 +3159,6 @@ name = "rustora-ui"
 version = "0.1.16"
 dependencies = [
  "chrono",
- "fluent-bundle",
  "indexmap",
  "log",
  "open",

@@ -68,3 +68,35 @@ impl Messages {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct OneFile(&'static str);
+
+    impl ReadFs for OneFile {
+        fn try_open(&self, filename: &str) -> Option<Vec<u8>> {
+            (filename == "test.ftl").then(|| self.0.as_bytes().to_vec())
+        }
+
+        fn exists(&self, filename: &str) -> bool {
+            filename == "test.ftl"
+        }
+    }
+
+    #[test]
+    fn select_expressions_are_formatted() {
+        let ftl = "dropped-in =\n    { $timeout ->\n        [one] { $player } will be dropped in { $timeout } second.\n       *[other] { $player } will be dropped in { $timeout } seconds.\n    }\n";
+        let messages = Messages::new(&["test.ftl".to_string()], &OneFile(ftl));
+        let format = |timeout| {
+            messages.get_with(
+                "dropped-in",
+                &[("player", MessageArg::Text("Bob")), ("timeout", MessageArg::Number(timeout))],
+            )
+        };
+        assert_eq!(format(1), "Bob will be dropped in 1 second.");
+        assert_eq!(format(5), "Bob will be dropped in 5 seconds.");
+        assert_eq!(messages.get("unknown"), "unknown");
+    }
+}

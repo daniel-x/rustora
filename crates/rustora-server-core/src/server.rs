@@ -17,6 +17,7 @@ use rustora_core::fieldloader::Color;
 use rustora_core::hash::{IndexMap, IndexSet};
 use rustora_core::miniyaml::{MiniYaml, MiniYamlNode, nodes_to_string};
 use rustora_core::world_types::MersenneTwister;
+use rustora_game::fluent::MessageArg;
 use rustora_game::players::{make_slot, sync_client_to_player_reference};
 use rustora_net::binary::Reader;
 use rustora_net::extensions;
@@ -189,6 +190,15 @@ impl From<i64> for FluentArg {
     }
 }
 
+impl FluentArg {
+    fn as_message_arg(&self) -> MessageArg<'_> {
+        match self {
+            FluentArg::Text(t) => MessageArg::Text(t),
+            FluentArg::Number(n) => MessageArg::Number(*n),
+        }
+    }
+}
+
 impl std::fmt::Display for FluentArg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -196,36 +206,6 @@ impl std::fmt::Display for FluentArg {
             FluentArg::Number(n) => write!(f, "{n}"),
         }
     }
-}
-
-/// The text of a Fluent message for the console and the log: `template` with each placeholder `{ $name }` replaced by
-/// its argument. A message that the server has no simple text for, such as one with a selector, is written as its
-/// key followed by the arguments.
-fn format_fluent_message(template: &str, key: &str, args: &[(&str, FluentArg)]) -> String {
-    if template == key {
-        let mut line = key.to_string();
-        for (name, value) in args {
-            line.push_str(&format!(" {name}={value}"));
-        }
-        return line;
-    }
-    let mut line = String::new();
-    let mut rest = template;
-    while let Some(start) = rest.find('{') {
-        let Some(len) = rest[start..].find('}') else {
-            break;
-        };
-        let placeholder = &rest[start..start + len + 1];
-        let name = placeholder[1..len].trim().strip_prefix('$');
-        line.push_str(&rest[..start]);
-        match args.iter().find(|(n, _)| Some(*n) == name) {
-            Some((_, value)) => line.push_str(&value.to_string()),
-            None => line.push_str(placeholder),
-        }
-        rest = &rest[start + len + 1..];
-    }
-    line.push_str(rest);
-    line
 }
 
 /// `FluentMessage.Serialize`.
@@ -1619,7 +1599,8 @@ impl Server {
     /// `SendFluentMessage`.
     pub fn send_fluent_message(&mut self, key: &str, args: &[(&str, FluentArg)]) {
         self.broadcast_order("FluentMessage", &serialize_fluent_message(key, args));
-        self.report(&format_fluent_message(&self.game_mod.message(key), key, args));
+        let args: Vec<_> = args.iter().map(|(name, value)| (*name, value.as_message_arg())).collect();
+        self.report(&self.game_mod.message_with(key, &args));
     }
 
     /// Writes a line that all players see to the server log and, on an independent server, to the console like
@@ -2050,17 +2031,6 @@ mod tests {
         assert_eq!(nodes[0].key, "FluentMessage");
         assert!(text.contains("\tKey: notification-joined"));
         assert!(text.contains("\t\tArgument@1:\n\t\t\tKey: team\n\t\t\tValue: 2\n\t\t\tType: Number"));
-    }
-
-    #[test]
-    fn fluent_messages_are_formatted_for_the_log() {
-        let args = [("player", "Bob".into()), ("team", 2i64.into())];
-        let template = "{ $player } (Team {$team}) has disconnected. { $unknown }";
-        assert_eq!(
-            format_fluent_message(template, "notification-team-player-disconnected", &args),
-            "Bob (Team 2) has disconnected. { $unknown }"
-        );
-        assert_eq!(format_fluent_message("key", "key", &args), "key player=Bob team=2");
     }
 
     #[test]

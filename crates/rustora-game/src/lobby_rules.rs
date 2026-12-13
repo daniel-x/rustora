@@ -289,6 +289,7 @@ pub struct ModLobbyRules {
     pub speeds: IndexMap<String, GameSpeed>,
     speed_names: IndexMap<String, String>,
     fluent: HashMap<String, String>,
+    messages: crate::fluent::Messages,
     restricted_colors: HashMap<String, Vec<Color>>,
 }
 
@@ -334,13 +335,19 @@ impl ModLobbyRules {
             speeds,
             speed_names,
             fluent,
+            messages: crate::fluent::Messages::new(&data.manifest.fluent_messages, &data.file_system),
             restricted_colors,
         })
     }
 
     /// The text of a mod Fluent message or attribute without arguments, or the key if unknown.
     pub fn message(&self, key: &str) -> String {
-        self.fluent.get(key).cloned().unwrap_or_else(|| key.to_string())
+        self.messages.get(key)
+    }
+
+    /// The text of a mod Fluent message with the arguments `args`, or the key if unknown.
+    pub fn message_with(&self, key: &str, args: &[(&str, crate::fluent::MessageArg)]) -> String {
+        self.messages.get_with(key, args)
     }
 
     /// `ColorPickerManagerInfo` of the default mod rules and the restricted colors of all tile sets.

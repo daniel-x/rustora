@@ -131,7 +131,9 @@ fn update_master_server(url: String, data: String, events: Sender<Event>, initia
     std::thread::spawn(move || {
         let messages = match rustora_net::web::post(&url, &data) {
             Ok(text) if initial.swap(false, Ordering::Relaxed) => {
-                log::info!(target: "server", "Master server: {text}");
+                if !text.trim().is_empty() {
+                    log::info!(target: "server", "Master server: {text}");
+                }
                 parse_master_response(&text)
             }
             Ok(_) => Vec::new(),
