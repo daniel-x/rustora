@@ -821,7 +821,8 @@ impl InstallState {
                 let _ = sender.send(InstallEvent::Status(status));
             };
             let source: &ModSource = &content.sources[source];
-            let result = install_from_source(source, Path::new(&path), &selected, &platform, &on_message);
+            let test_files = content.test_files(&selected);
+            let result = install_from_source(source, Path::new(&path), &selected, &test_files, &platform, &on_message);
             let _ = sender.send(if result.is_ok() {
                 InstallEvent::Installed
             } else {

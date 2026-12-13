@@ -983,6 +983,7 @@ impl Client {
     ) -> Client {
         let settings = Settings::load(Path::new(support).join("settings.yaml"), args);
         let platform = Platform::new(engine.to_path_buf(), support);
+        rustora_client::installer::recover_interrupted_install(&platform);
         rustora_ui::geoip::initialize(engine);
         let mut mod_data = ModData::load(platform.clone(), mod_id).expect("load mod");
         let installer_mod = mod_data.content_installer_mod();

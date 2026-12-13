@@ -34,6 +34,46 @@ pub fn write_install_log(platform: &Platform, line: &str) {
     }
 }
 
+/// The test files of the packages that an installation writes, one per line. The journal exists while the
+/// installation runs. After an interruption, such as a crash or a browser closed before its storage received all
+/// files, [`recover_interrupted_install`] removes these test files, so the packages count as not installed. The browser
+/// storage receives the changes in order, so it has the journal before the first file and loses it after the last.
+const INSTALL_JOURNAL: &str = "^SupportDir|Content/rustora-install-journal.txt";
+
+/// Runs `install` with the journal of `test_files` in place.
+fn journaled(platform: &Platform, test_files: &[String], install: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let journal = platform.resolve_path(INSTALL_JOURNAL);
+    if let Some(parent) = Path::new(&journal).parent() {
+        rustora_core::disk::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    rustora_core::disk::write(&journal, test_files.join("\n")).map_err(|e| format!("{journal}: {e}"))?;
+    let result = install();
+    if let Err(e) = rustora_core::disk::remove_file(&journal) {
+        write_install_log(platform, &format!("Cannot delete {journal}: {e}"));
+    }
+    result
+}
+
+/// Removes the test files that the journal of an interrupted installation lists, and the journal.
+pub fn recover_interrupted_install(platform: &Platform) {
+    let journal = platform.resolve_path(INSTALL_JOURNAL);
+    let Ok(text) = rustora_core::disk::read_to_string(&journal) else {
+        return;
+    };
+    log::warn!("an installation was interrupted; its packages need to be installed again");
+    write_install_log(platform, "Removing the test files of an interrupted installation");
+    let files: Vec<String> = text
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| platform.resolve_path(l))
+        .filter(|f| rustora_core::disk::is_file(f))
+        .collect();
+    delete_files(&files, platform);
+    if let Err(e) = rustora_core::disk::remove_file(&journal) {
+        write_install_log(platform, &format!("Cannot delete {journal}: {e}"));
+    }
+}
+
 /// An argument of a `StatusMessage`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StatusArg {
@@ -113,6 +153,8 @@ pub struct ModDownload {
     pub mirror_list: Option<String>,
     pub sha1: Option<String>,
     pub extract: Vec<(String, String)>,
+    /// The test files of the packages that this download installs.
+    pub test_files: Vec<String>,
 }
 
 /// `ModContent` with its source and download files loaded, in file order.
@@ -170,6 +212,7 @@ fn parse_download(yaml: &MiniYaml) -> ModDownload {
                 .map(|e| (e.key.clone(), e.value.value.clone().unwrap_or_default()))
                 .collect()
         }),
+        test_files: Vec::new(),
     }
 }
 
@@ -203,11 +246,23 @@ impl ModContent {
         });
         let downloads = ModData::load_yaml(&mod_data.file_system, &keys(content, "Downloads"), None)?;
         let sources = ModData::load_yaml(&mod_data.file_system, &keys(content, "Sources"), None)?;
+        let downloads = downloads
+            .iter()
+            .map(|d| {
+                let mut download = parse_download(&d.value);
+                download.test_files = packages
+                    .iter()
+                    .filter(|p| p.download.as_deref() == Some(d.key.as_str()))
+                    .flat_map(|p| p.test_files.iter().cloned())
+                    .collect();
+                (d.key.clone(), download)
+            })
+            .collect();
         Ok(ModContent {
             target_mod: value(content, "Mod").ok_or_else(|| GameError::Data("ModContent has no Mod".to_string()))?,
             quick_download: value(content, "QuickDownload"),
             packages,
-            downloads: downloads.iter().map(|d| (d.key.clone(), parse_download(&d.value))).collect(),
+            downloads,
             sources: sources.iter().map(|s| parse_source(&s.key, &s.value)).collect(),
         })
     }
@@ -218,6 +273,15 @@ impl ModContent {
 
     pub fn source(&self, key: &str) -> Option<&ModSource> {
         self.sources.iter().find(|s| s.key == key)
+    }
+
+    /// The test files of the packages with the given identifiers.
+    pub fn test_files(&self, identifiers: &[String]) -> Vec<String> {
+        self.packages
+            .iter()
+            .filter(|p| identifiers.contains(&p.identifier))
+            .flat_map(|p| p.test_files.iter().cloned())
+            .collect()
     }
 
     /// `ModContentLogic`: whether every required package is installed.
@@ -744,11 +808,12 @@ fn run_source_actions(package: &MiniYaml, ctx: &mut InstallContext) -> Result<()
 }
 
 /// `InstallFromSourceLogic.InstallFromSource`, without the status changes of the user interface. Removes the files
-/// that it extracted when an action fails.
+/// that it extracted when an action fails. `test_files` are those of the selected packages, for the journal.
 pub fn install_from_source(
     source: &ModSource,
     path: &Path,
     selected: &[String],
+    test_files: &[String],
     platform: &Platform,
     on_message: &dyn Fn(StatusMessage),
 ) -> Result<(), String> {
@@ -759,7 +824,7 @@ pub fn install_from_source(
         extracted: &mut extracted,
         on_message,
     };
-    let result: Result<(), String> = (|| {
+    let result = journaled(platform, test_files, || {
         if let Some(before) = source.install.iter().find(|n| n.key == "BeforeInstall") {
             run_source_actions(&before.value, &mut ctx)?;
         }
@@ -776,7 +841,7 @@ pub fn install_from_source(
             run_source_actions(&after.value, &mut ctx)?;
         }
         Ok(())
-    })();
+    });
     if let Err(e) = &result {
         write_install_log(platform, &format!("Installation failed: {e}"));
         delete_files(&extracted, platform);
@@ -806,7 +871,7 @@ pub fn delete_files(files: &[String], platform: &Platform) {
 /// Extracts the entries of a downloaded zip file, as `DownloadPackageLogic` does. Removes the extracted files on failure.
 pub fn extract_download(download: &ModDownload, archive: &Path, platform: &Platform, on_entry: &dyn Fn(&str)) -> Result<(), String> {
     let mut extracted = Vec::new();
-    let result: Result<(), String> = (|| {
+    let result = journaled(platform, &download.test_files, || {
         let file = rustora_core::disk::open(archive).map_err(|e| e.to_string())?;
         let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
         for (target, entry_name) in &download.extract {
@@ -826,7 +891,7 @@ pub fn extract_download(download: &ModDownload, archive: &Path, platform: &Platf
             std::io::copy(&mut entry, &mut output).map_err(|e| format!("{target}: {e}"))?;
         }
         Ok(())
-    })();
+    });
     if let Err(e) = &result {
         write_install_log(platform, &format!("Archive extraction failed: {e}"));
         delete_files(&extracted, platform);
@@ -919,7 +984,7 @@ mod tests {
                 ..ModSource::default()
             };
             let selected: Vec<String> = selected.iter().map(|s| s.to_string()).collect();
-            install_from_source(&source, &source_dir, &selected, &platform, &|_| {})
+            install_from_source(&source, &source_dir, &selected, &[], &platform, &|_| {})
         };
         let text = "ContentPackage@a:\n\tName: a\n\tActions:\n\t\tCopy: data\n\t\t\t^SupportDir|out/one.bin: one.bin\n\
                     ContentPackage@b:\n\tName: b\n\tActions:\n\t\tExtractRaw: raw.bin\n\t\t\t^SupportDir|out/raw.bin:\n\t\t\t\tOffset: 2\n\t\t\t\tLength: 3\n";
@@ -937,6 +1002,31 @@ mod tests {
         let delete = "AfterInstall:\n\tActions:\n\t\tDelete: ^SupportDir|out/one.bin\n";
         install(delete, &[]).unwrap();
         assert!(!dir.join("support/out/one.bin").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_installation_loses_its_test_files() {
+        let dir = temp_dir("journal");
+        let source_dir = dir.join("source");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::write(source_dir.join("one.bin"), b"one").unwrap();
+        let platform = Platform::new(dir.join("engine"), dir.join("support"));
+        let journal = dir.join("support/Content/rustora-install-journal.txt");
+        let source = ModSource {
+            install: yaml("AfterInstall:\n\tActions:\n\t\tCopy: .\n\t\t\t^SupportDir|out/one.bin: one.bin\n"),
+            ..ModSource::default()
+        };
+        let test_files = ["^SupportDir|out/one.bin".to_string()];
+        install_from_source(&source, &source_dir, &[], &test_files, &platform, &|_| {}).unwrap();
+        assert!(!journal.exists());
+        recover_interrupted_install(&platform);
+        assert!(dir.join("support/out/one.bin").exists());
+
+        fs::write(&journal, "^SupportDir|out/one.bin\n^SupportDir|out/missing.bin").unwrap();
+        recover_interrupted_install(&platform);
+        assert!(!dir.join("support/out/one.bin").exists());
+        assert!(!journal.exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -959,7 +1049,7 @@ mod tests {
             install: yaml("AfterInstall:\n\tActions:\n\t\tExtractMix: test.mix\n\t\t\t^SupportDir|file.dat: file.dat\n"),
             ..ModSource::default()
         };
-        install_from_source(&source, &dir, &[], &platform, &|_| {}).unwrap();
+        install_from_source(&source, &dir, &[], &[], &platform, &|_| {}).unwrap();
         assert_eq!(fs::read(dir.join("support/file.dat")).unwrap(), payload);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -977,6 +1067,7 @@ mod tests {
         assert_eq!(content.quick_download.as_deref(), Some("quickinstall"));
         assert!(content.packages.iter().any(|p| p.identifier == "base" && p.required));
         assert!(content.download("quickinstall").is_some_and(|d| d.mirror_list.is_some()));
+        assert!(content.download("openra-assets").is_some_and(|d| d.test_files.len() == 4));
         assert_eq!(content.source("ra-steam").and_then(|s| s.app_id.as_deref()), Some("2229840"));
         assert!(!content.required_content_installed(&mod_data.platform));
         fs::remove_dir_all(&support).unwrap();
