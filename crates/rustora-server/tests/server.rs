@@ -8,9 +8,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -42,12 +42,23 @@ struct ServerProcess {
     port: u16,
     /// The support directory that the test gave the server.
     support: PathBuf,
+    /// The lines of the server's standard output so far, printed when the test fails.
+    output: Arc<Mutex<Vec<String>>>,
 }
 
 impl Drop for ServerProcess {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if std::thread::panicking() {
+            let output = self.output.lock().unwrap_or_else(|e| e.into_inner());
+            eprintln!("rustora-server output of the failed test:\n{}", output.join("\n"));
+            let logs = self.support.join("rustora").join("Logs");
+            for entry in std::fs::read_dir(&logs).into_iter().flatten().flatten() {
+                let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+                eprintln!("{}:\n{text}", entry.path().display());
+            }
+        }
     }
 }
 
@@ -79,15 +90,23 @@ fn start_server(engine: &Path, args: &[&str]) -> ServerProcess {
         .expect("start rustora-server");
     let stdout = child.stdout.take().expect("piped stdout");
     let (send, receive) = std::sync::mpsc::channel();
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let lines = output.clone();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            lines.lock().unwrap_or_else(|e| e.into_inner()).push(line.clone());
             if let Some(port) = line.strip_prefix("Listening on port ").and_then(|p| p.trim().parse::<u16>().ok()) {
                 let _ = send.send(port);
             }
         }
     });
     let port = receive.recv_timeout(STARTUP_PATIENCE).expect("the server announces its port");
-    ServerProcess { child, port, support }
+    ServerProcess {
+        child,
+        port,
+        support,
+        output,
+    }
 }
 
 /// One packet from the server.
