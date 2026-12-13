@@ -48,6 +48,9 @@ const MAX_ASSET_REQUEST: usize = 1024;
 const ASSET_QUEUE: usize = 2;
 /// How long an asset session without a running download and a response write may wait at most.
 const ASSET_IDLE: Duration = Duration::from_secs(30);
+/// How long a finished asset response may take at most until the client has acknowledged all of it. QUIC buffers
+/// the response, so the last write returns long before a slow client has it.
+const ASSET_DELIVERY: Duration = Duration::from_secs(15 * 60);
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -249,7 +252,8 @@ async fn read_asset_request(recv: &mut RecvStream) -> Option<String> {
 }
 
 /// Serves one stream of an asset session: reads the request, hands it to `handler` and sends what the handler writes.
-/// A write that waits longer than [`ASSET_IDLE`] resets the stream.
+/// A write that waits longer than [`ASSET_IDLE`] resets the stream. It returns when the client has acknowledged the
+/// whole response, so that the session stays open until then.
 async fn serve_asset_stream(mut send: SendStream, mut recv: RecvStream, remote: SocketAddr, handler: Arc<dyn SessionHandler>) {
     let Ok(Some(request)) = tokio::time::timeout(STREAM_TIMEOUT, read_asset_request(&mut recv)).await else {
         let _ = send.reset(1u32.into());
@@ -263,7 +267,9 @@ async fn serve_asset_stream(mut send: SendStream, mut recv: RecvStream, remote: 
             return;
         }
     }
-    let _ = tokio::time::timeout(ASSET_IDLE, send.finish()).await;
+    if matches!(tokio::time::timeout(ASSET_IDLE, send.finish()).await, Ok(Ok(()))) {
+        let _ = tokio::time::timeout(ASSET_DELIVERY, send.quic_stream().stopped()).await;
+    }
 }
 
 /// Accepts the streams of an asset session until the peer closes it. The session ends when it has had no stream
