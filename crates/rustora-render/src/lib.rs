@@ -575,23 +575,27 @@ impl GpuBackend {
         if self.post.as_ref().is_none_or(|p| p.size != size) {
             self.post = Some(post::PostResources::new(&self.device, self.format, size));
         }
-        let post = self.post.take().expect("post resources");
+        let mut post = self.post.take().expect("post resources");
+        let region = [world_size.0 / width as f32, world_size.1 / height as f32];
+        let uniforms: Vec<post::PostUniform> = passes
+            .iter()
+            .map(|pass| post::PostUniform::of(pass.effect))
+            .chain(std::iter::once(post::PostUniform::copy(region)))
+            .collect();
+        post.set_uniforms(&self.device, &self.queue, &uniforms);
         let mut start = 0u32;
         let mut first = true;
-        for pass in passes {
+        for (index, pass) in passes.iter().enumerate() {
             let end = pass.at.min(quads.len()) as u32;
             self.draw_batches(&mut encoder, &post.world_view, first, &batches, start, end.max(start));
             first = false;
             start = end.max(start);
             post.snapshot(&mut encoder);
-            let bind_group = post.bind_group(&self.device, &self.queue, post::PostUniform::of(pass.effect));
-            Self::draw_post(&mut encoder, &post, &post.world_view, &bind_group, false);
+            Self::draw_post(&mut encoder, &post, &post.world_view, post.bind_group(index), false);
         }
         self.draw_batches(&mut encoder, &post.world_view, first, &batches, start, quads.len() as u32);
         post.snapshot(&mut encoder);
-        let region = [world_size.0 / width as f32, world_size.1 / height as f32];
-        let bind_group = post.bind_group(&self.device, &self.queue, post::PostUniform::copy(region));
-        Self::draw_post(&mut encoder, &post, target, &bind_group, true);
+        Self::draw_post(&mut encoder, &post, target, post.bind_group(passes.len()), true);
         self.queue.submit([encoder.finish()]);
         self.post = Some(post);
     }

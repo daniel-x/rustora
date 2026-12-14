@@ -90,6 +90,9 @@ pub(crate) struct PostResources {
     snapshot_view: wgpu::TextureView,
     pub pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    /// The uniform buffer and bind group of each pass of a frame, the final copy included. They live as long as the
+    /// buffers of this size, since a buffer per frame made a GL buffer per frame in WebGL.
+    uniforms: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
 }
 
 impl PostResources {
@@ -185,32 +188,44 @@ impl PostResources {
             snapshot,
             pipeline,
             layout,
+            uniforms: Vec::new(),
         }
     }
 
-    /// A bind group of the snapshot with its own uniform buffer holding `uniform`.
-    pub fn bind_group(&self, device: &wgpu::Device, queue: &wgpu::Queue, uniform: PostUniform) -> wgpu::BindGroup {
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("post uniform"),
-            size: std::mem::size_of::<PostUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&buffer, 0, bytemuck::bytes_of(&uniform));
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("post"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&self.snapshot_view),
-                },
-            ],
-        })
+    /// Writes the uniforms of the passes of a frame, one buffer each, which [`PostResources::bind_group`] binds with
+    /// the snapshot. It adds buffers only when a frame has more passes than all before.
+    pub fn set_uniforms(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, uniforms: &[PostUniform]) {
+        while self.uniforms.len() < uniforms.len() {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("post uniform"),
+                size: std::mem::size_of::<PostUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("post"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.snapshot_view),
+                    },
+                ],
+            });
+            self.uniforms.push((buffer, bind_group));
+        }
+        for ((buffer, _), uniform) in self.uniforms.iter().zip(uniforms) {
+            queue.write_buffer(buffer, 0, bytemuck::bytes_of(uniform));
+        }
+    }
+
+    /// The bind group of the pass `index` of the frame, with the uniform of [`PostResources::set_uniforms`].
+    pub fn bind_group(&self, index: usize) -> &wgpu::BindGroup {
+        &self.uniforms[index].1
     }
 
     /// `Renderer.WorldBufferSnapshot`.
