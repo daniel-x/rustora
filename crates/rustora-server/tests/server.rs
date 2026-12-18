@@ -20,6 +20,7 @@ use rustora_client::crypto_util;
 use rustora_core::world_types::CPos;
 use rustora_net::binary::Reader;
 use rustora_net::compact::{self, ClientBatch, ClientDatagram, Payload, ServerBatch, ServerDatagram, Tick};
+use rustora_net::extensions;
 use rustora_net::handshake::{HandshakeRequest, HandshakeResponse, ORDERS_PROTOCOL};
 use rustora_net::lobby_setup::{BotSetup, InitialLobby, LobbySetup, SlotSetup};
 use rustora_net::order::{RawOrder, RawTarget, order_type};
@@ -1464,6 +1465,29 @@ fn retitled_map(source: &Path, title: &str) -> (Vec<u8>, String) {
     let package = rustora_fs::ZipPackage::from_bytes(data.clone(), "retitled.oramap").unwrap();
     let uid = rustora_game::map::MapPackage::load(Arc::new(package)).unwrap().uid;
     (data, uid)
+}
+
+/// A server without a map pool lists its maps for rustora clients only, again after it downloaded one.
+#[test]
+fn rustora_clients_get_the_maps_of_a_server_without_a_map_pool() {
+    let Some(engine) = engine_dir() else { return };
+    let (package, uid) = retitled_map(&engine.join("mods/ra/maps").join(MAP), "Offered Lord");
+    let (url, _requests) = start_http_stub(package);
+    let server = start_server(&engine, &["--map-repository", &url]);
+    let mut admin = join(server.port);
+    let initial = admin.lobby.global_settings.map.clone().unwrap();
+    let mut openra = join(server.port);
+
+    let software = RawOrder::from_target_string(extensions::CLIENT_SOFTWARE, &extensions::own_software(), true);
+    admin.send_packet(0, &software.serialize());
+    let is_list = |m: &String, uid: &str| m.split(", ").count() > 1 && m.split(", ").any(|u| u == uid);
+    assert!(admin.pump(VERSION, |c| c.messages.iter().any(|m| is_list(m, &initial))));
+    assert!(!admin.messages.iter().any(|m| is_list(m, &uid)));
+
+    admin.command(&format!("map {uid}"));
+    assert!(admin.pump(VERSION, |c| c.messages.iter().any(|m| is_list(m, &uid))));
+    assert!(openra.pump(VERSION, |c| c.lobby.global_settings.map.as_deref() == Some(uid.as_str())));
+    assert!(!openra.messages.iter().any(|m| is_list(m, &initial)));
 }
 
 #[test]

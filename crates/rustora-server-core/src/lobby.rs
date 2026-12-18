@@ -377,6 +377,7 @@ impl Server {
         let result = package.and_then(|path| {
             self.game_mod.add_downloaded_map(&path, &query.uid)?;
             log::info!(target: "server", "Downloaded map {} to {}", query.uid, path.display());
+            self.update_offered_maps();
             Ok(())
         });
         let client = self.lobby.client_with_index(query.player_index).cloned();

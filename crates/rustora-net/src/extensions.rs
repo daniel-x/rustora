@@ -26,9 +26,12 @@ pub const SYNC_LATENCY: &str = "SyncLatency";
 /// The software that a client counts as when it does not announce one.
 pub const OPENRA_SOFTWARE: &str = "OpenRA";
 
+/// The start of the `ClientSoftware` text of every rustora client.
+pub const RUSTORA_SOFTWARE: &str = "rustora ";
+
 /// The `ClientSoftware` text of this program.
 pub fn own_software() -> String {
-    format!("rustora {}", env!("CARGO_PKG_VERSION"))
+    format!("{RUSTORA_SOFTWARE}{}", env!("CARGO_PKG_VERSION"))
 }
 
 /// The `SyncClientSoftware` text: `ClientSoftware@<index>: <software>` for each client.

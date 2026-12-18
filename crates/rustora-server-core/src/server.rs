@@ -388,7 +388,8 @@ pub struct Server {
     /// `kick <index> <temp ban> True True`, a rustora extension.
     pub auto_ban_ips_by_nickname: Vec<String>,
     /// `MapPool`: the maps an independent server offers, its lobby maps unless `MapPool` or a map repository is
-    /// set. Other servers offer every map.
+    /// set. Other servers offer every map. Without a pool, rustora clients still get the lobby maps of an independent
+    /// server, see [`Server::update_offered_maps`].
     pub map_pool: Option<IndexSet<String>>,
     pub vote_kick: VoteKickTracker,
     pending_authentication: HashMap<i32, Client>,
@@ -1571,6 +1572,29 @@ impl Server {
         self.client_software.insert(player_index, software.trim().to_string());
         let text = self.client_software_text();
         self.broadcast_order(extensions::SYNC_CLIENT_SOFTWARE, &text);
+        self.send_offered_maps(player_index);
+    }
+
+    /// Sends the lobby maps of an independent server without a map pool to a rustora client as `SyncMapPool`, for the
+    /// Server Maps tab of its map chooser. The server still accepts every map. An OpenRA client does not get them,
+    /// since it hides its own maps when it has a pool.
+    fn send_offered_maps(&mut self, player_index: i32) {
+        let is_rustora = self
+            .client_software
+            .get(&player_index)
+            .is_some_and(|s| s.starts_with(extensions::RUSTORA_SOFTWARE));
+        if self.is_independent() && self.map_pool.is_none() && is_rustora {
+            let maps = self.game_mod.lobby_maps().join(", ");
+            self.send_order_to(player_index, "SyncMapPool", &maps);
+        }
+    }
+
+    /// Sends the lobby maps again after the server got a new one.
+    pub(crate) fn update_offered_maps(&mut self) {
+        let clients: Vec<i32> = self.client_software.keys().copied().collect();
+        for index in clients {
+            self.send_offered_maps(index);
+        }
     }
 
     pub(crate) fn client_software_text(&self) -> String {
